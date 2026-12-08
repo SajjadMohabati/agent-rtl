@@ -53,3 +53,9 @@ open -a "/Applications/Agent RTL.app"
 ## لایسنس
 
 این پروژه تحت لایسنس [MIT](LICENSE) منتشر شده است. فونت‌های فارسی همراه برنامه تحت لایسنس [SIL Open Font License](Resources/fonts/OFL.txt) هستند.
+
+---
+
+<p align="center">
+  ساخته شده توسط <a href="https://github.com/SajjadMohabati"><strong>SajjadMohabati</strong></a>
+</p>

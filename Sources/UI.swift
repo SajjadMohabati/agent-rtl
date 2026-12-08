@@ -227,6 +227,26 @@ struct ContentView: View {
 
                 updateFooterStatus
             }
+
+            Divider()
+
+            HStack(spacing: 4) {
+                Text("ساخته شده توسط")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Link(
+                    "SajjadMohabati",
+                    destination: URL(string: "https://github.com/SajjadMohabati")!
+                )
+                .font(.caption2.weight(.medium))
+                Spacer()
+                Link(
+                    "github.com/SajjadMohabati/agent-rtl",
+                    destination: URL(string: "https://github.com/SajjadMohabati/agent-rtl")!
+                )
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            }
         }
         .padding(16)
         .frame(width: 500)
