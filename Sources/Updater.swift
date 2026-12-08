@@ -23,6 +23,14 @@ final class Updater: ObservableObject {
     @Published var state: State = .idle
     @Published var dismissedVersion: String?
 
+    private lazy var directSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 15
+        return URLSession(configuration: config)
+    }()
+
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     }
@@ -58,18 +66,30 @@ final class Updater: ObservableObject {
         state = .idle
     }
 
+    private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        do {
+            return try await URLSession.shared.data(for: request)
+        } catch {
+            return try await directSession.data(for: request)
+        }
+    }
+
     private func fetchLatestRelease() async throws -> ReleaseInfo? {
         guard let url = URL(string: "https://api.github.com/repos/\(Self.repo)/releases/latest") else {
             return nil
         }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 8
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("AgentRTL/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await perform(request)
         if let http = response as? HTTPURLResponse {
             if http.statusCode == 404 { return nil }
+            if http.statusCode == 403 || http.statusCode == 429 {
+                return try await fetchLatestReleaseFromWeb()
+            }
             guard (200...299).contains(http.statusCode) else {
                 throw URLError(.badServerResponse)
             }
@@ -98,6 +118,42 @@ final class Updater: ObservableObject {
             downloadURL: downloadURL,
             releasePageURL: htmlURL,
             notes: notes
+        )
+    }
+
+    private func fetchLatestReleaseFromWeb() async throws -> ReleaseInfo? {
+        guard let url = URL(string: "https://github.com/\(Self.repo)/releases/latest") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("AgentRTL/\(currentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let (_, response) = try await perform(request)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 404 { return nil }
+            guard (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+        }
+
+        guard let finalURL = response.url,
+            let range = finalURL.path.range(of: "/releases/tag/")
+        else { return nil }
+
+        let tag = String(finalURL.path[range.upperBound...])
+        let cleanVersion = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV /"))
+        guard !cleanVersion.isEmpty else { return nil }
+
+        let dmgURL =
+            URL(string: "https://github.com/\(Self.repo)/releases/download/\(tag)/AgentRTL.dmg")
+            ?? finalURL
+        return ReleaseInfo(
+            version: cleanVersion,
+            downloadURL: dmgURL,
+            releasePageURL: finalURL,
+            notes: ""
         )
     }
 

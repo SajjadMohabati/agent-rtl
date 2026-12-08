@@ -26,6 +26,7 @@ final class Store: ObservableObject {
     }
     @Published var status: [String: String] = [:]
     @Published var busy = false
+    @Published var showInfo = false
 
     private let defaults = UserDefaults.standard
     private var sources: [AppKind: String] = [:]
@@ -227,26 +228,6 @@ struct ContentView: View {
 
                 updateFooterStatus
             }
-
-            Divider()
-
-            HStack(spacing: 4) {
-                Text("ساخته شده توسط")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                Link(
-                    "SajjadMohabati",
-                    destination: URL(string: "https://github.com/SajjadMohabati")!
-                )
-                .font(.caption2.weight(.medium))
-                Spacer()
-                Link(
-                    "github.com/SajjadMohabati/agent-rtl",
-                    destination: URL(string: "https://github.com/SajjadMohabati/agent-rtl")!
-                )
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            }
         }
         .padding(16)
         .frame(width: 500)
@@ -289,8 +270,57 @@ struct ContentView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("بررسی مجدد اپ‌های نصب‌شده")
+
+                Button {
+                    store.showInfo.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.borderless)
+                .help("درباره Agent RTL")
+                .popover(isPresented: $store.showInfo, arrowEdge: .bottom) {
+                    infoPopover
+                }
             }
         }
+    }
+
+    private var infoPopover: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Agent RTL")
+                    .font(.headline)
+                Text("v\(updater.currentVersion)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.secondary.opacity(0.12)))
+            }
+
+            Divider()
+
+            HStack(spacing: 4) {
+                Text("ساخته شده توسط")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Link(
+                    "SajjadMohabati",
+                    destination: URL(string: "https://github.com/SajjadMohabati")!
+                )
+                .font(.caption.weight(.medium))
+            }
+
+            Link(
+                "github.com/SajjadMohabati/agent-rtl",
+                destination: URL(string: "https://github.com/SajjadMohabati/agent-rtl")!
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .fixedSize()
+        .environment(\.layoutDirection, .rightToLeft)
     }
 
     private func updateBanner(_ release: ReleaseInfo) -> some View {
