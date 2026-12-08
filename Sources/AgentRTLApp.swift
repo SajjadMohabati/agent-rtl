@@ -1,8 +1,17 @@
+import AppKit
 import SwiftUI
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+}
 
 @main
 struct AgentRTLApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = Store()
+    @StateObject private var updater = Updater()
 
     init() {
         // The one runnable check for the injection path: it drives exactly what the window drives,
@@ -34,11 +43,15 @@ struct AgentRTLApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Agent RTL") {
-            ContentView()
+        MenuBarExtra {
+            MenuBarView()
                 .environmentObject(store)
+                .environmentObject(updater)
                 .environment(\.layoutDirection, .rightToLeft)
+        } label: {
+            Image(nsImage: MenuBarIcon.templateImage)
+                .accessibilityLabel("Agent RTL")
         }
-        .windowResizability(.contentSize)
+        .menuBarExtraStyle(.window)
     }
 }
