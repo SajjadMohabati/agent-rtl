@@ -364,11 +364,15 @@ enum Engine {
 
       function dirOf(text) {
         if (!text) return null;
+        var prose = text.replace(
+          /\b(?:https?:\/\/\S+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[A-Z0-9_=-]*|[A-Za-z0-9]+_[A-Za-z0-9_]+)\b/g,
+          ' '
+        );
         var rtlCount = 0;
         var ltrCount = 0;
         var firstStrong = null;
-        for (var i = 0; i < text.length; i++) {
-          var ch = text[i];
+        for (var i = 0; i < prose.length; i++) {
+          var ch = prose[i];
           if (RTL_RE.test(ch)) {
             rtlCount++;
             if (!firstStrong) firstStrong = 'rtl';
@@ -377,7 +381,7 @@ enum Engine {
             if (!firstStrong) firstStrong = 'ltr';
           }
         }
-        if (rtlCount === 0) return ltrCount > 0 ? 'ltr' : null;
+        if (rtlCount === 0) return LTR_RE.test(text) ? 'ltr' : null;
         if (ltrCount === 0) return 'rtl';
         if (firstStrong === 'rtl') return 'rtl';
         return rtlCount >= ltrCount * 0.3 ? 'rtl' : 'ltr';
@@ -389,16 +393,25 @@ enum Engine {
           return el.value || '';
         }
         var out = '';
-        var children = el.childNodes;
-        for (var i = 0; i < children.length; i++) {
-          var node = children[i];
-          if (node.nodeType === 3) {
-            out += node.textContent;
-          } else if (node.nodeType === 1) {
-            if (node.matches && node.matches('pre,code,kbd,samp,svg,script,style')) continue;
-            out += node.textContent;
+        var isListItem = tag === 'LI';
+        function walk(node) {
+          var children = node.childNodes;
+          for (var i = 0; i < children.length; i++) {
+            var child = children[i];
+            if (child.nodeType === 3) {
+              out += child.textContent;
+            } else if (child.nodeType === 1) {
+              if (child.matches && child.matches('pre,code,kbd,samp,svg,script,style,.monaco-editor,.cm-editor,.xterm')) {
+                continue;
+              }
+              if (isListItem && (child.tagName === 'UL' || child.tagName === 'OL')) {
+                continue;
+              }
+              walk(child);
+            }
           }
         }
+        walk(el);
         return out;
       }
 
