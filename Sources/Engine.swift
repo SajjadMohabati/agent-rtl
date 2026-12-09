@@ -209,6 +209,15 @@ enum Engine {
               text-align: left !important;
               unicode-bidi: isolate !important;
             }
+            [data-agent-rtl="rtl"] a,
+            [data-agent-rtl="rtl"] strong,
+            [data-agent-rtl="rtl"] b {
+              unicode-bidi: isolate !important;
+            }
+            [data-agent-rtl-chip="ltr"] {
+              direction: ltr !important;
+              unicode-bidi: isolate !important;
+            }
 
             /* Editable inputs: use unicode-bidi: normal to avoid Chromium caret bugs */
             [contenteditable="true"][data-agent-rtl="rtl"],
@@ -447,13 +456,31 @@ enum Engine {
           if (el.querySelector && el.querySelector('p, div, li')) return;
         }
 
-        setAttr(el, dirOf(extractText(el)));
+        var dir = dirOf(extractText(el));
+        setAttr(el, dir);
+        if (dir === 'rtl' && el.querySelectorAll) {
+          var chips = el.querySelectorAll('a, span');
+          for (var c = 0; c < chips.length; c++) {
+            var ch = chips[c];
+            if (ch.tagName === 'SPAN' && !ch.querySelector('svg')) continue;
+            var ct = ch.textContent || '';
+            if (!RTL_RE.test(ct) && LTR_RE.test(ct)) {
+              if (ch.getAttribute('data-agent-rtl-chip') !== 'ltr') {
+                ch.setAttribute('data-agent-rtl-chip', 'ltr');
+              }
+            }
+          }
+        }
       }
 
       function labelLeafRTL(el) {
         if (!el || el.nodeType !== 1) return;
         if (el.closest && el.closest(SKIP_ANCESTOR)) return;
         if (el.getAttribute && el.getAttribute('contenteditable') === 'true') return;
+        if (el.closest && el.closest(PROSE_SEL)) {
+          if (el.hasAttribute('data-agent-rtl')) el.removeAttribute('data-agent-rtl');
+          return;
+        }
         if (el.querySelector && el.querySelector(BLOCK_CHILD_SEL)) return;
 
         var txt = extractText(el);
