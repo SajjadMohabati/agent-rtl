@@ -9,9 +9,11 @@ NAME=AgentRTL
 rm -rf build dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/fonts"
 
-swiftc -O -swift-version 5 -parse-as-library \
+swiftc -O -whole-module-optimization -swift-version 5 -parse-as-library \
   Sources/*.swift -o "$APP/Contents/MacOS/$NAME" \
   -framework SwiftUI -framework AppKit
+
+strip -x "$APP/Contents/MacOS/$NAME" 2>/dev/null || true
 
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"

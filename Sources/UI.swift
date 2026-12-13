@@ -65,18 +65,23 @@ struct AppSettings: Codable, Equatable {
 final class Store: ObservableObject {
     @Published var apps: [TargetApp] = []
     @Published var enabled: Set<String> = [] {
-        didSet { defaults.set(Array(enabled), forKey: "enabled") }
+        didSet {
+            guard enabled != oldValue else { return }
+            defaults.set(Array(enabled), forKey: "enabled")
+        }
     }
     @Published var appSettings: [String: AppSettings] = [:] {
         didSet {
-            saveSettings()
-            rebuild()
+            guard appSettings != oldValue else { return }
+            scheduleSettingsApply()
         }
     }
     @Published var rtl: Bool = true {
         didSet {
+            guard rtl != oldValue else { return }
             defaults.set(rtl, forKey: "rtl")
-            rebuild()
+            invalidateSources()
+            triggerTick(forceProbe: false)
         }
     }
     @Published var status: [String: String] = [:]
@@ -84,9 +89,27 @@ final class Store: ObservableObject {
     @Published var busyAppIDs: Set<String> = []
 
     private let defaults = UserDefaults.standard
-    private var sources: [AppKind: String] = [:]
+    private var sources: [AppKind: (hash: String, source: String)] = [:]
     private var icons: [String: NSImage] = [:]
+
+    // Per-target injection state: avoids re-sending ~150KB font+script when already active.
+    private var appliedHashByTarget: [String: String] = [:]
+    private var countByTarget: [String: Int] = [:]
+    private var lastProbeByTarget: [String: Date] = [:]
+    private var appIDByTarget: [String: String] = [:]
+
     private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
+    private var settingsDebounceTask: Task<Void, Never>?
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    private var isTicking = false
+    private var pendingTick = false
+    private var pendingForceProbe = false
+
+    private static let probeInterval: TimeInterval = 15.0
+    private static let healthyPollInterval: TimeInterval = 5.0
+    private static let waitingPollInterval: TimeInterval = 4.0
 
     init() {
         refreshApps()
@@ -108,15 +131,120 @@ final class Store: ObservableObject {
             }
             appSettings = initial
         }
-        rebuild()
+
         if !CommandLine.arguments.contains("--check") {
+            installWorkspaceObservers()
             start()
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+        settingsDebounceTask?.cancel()
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            nc.removeObserver(obs)
+        }
+    }
+
+    private func installWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let watchedBundleIDs = Set(AppKind.allCases.map(\.bundleID))
+
+        let launchObs = nc.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard
+                let runningApp = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                let bid = runningApp.bundleIdentifier,
+                watchedBundleIDs.contains(bid)
+            else { return }
+            Task { @MainActor [weak self] in
+                self?.triggerTick(forceProbe: false)
+            }
+        }
+
+        let termObs = nc.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard
+                let runningApp = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                let bid = runningApp.bundleIdentifier,
+                let kind = AppKind.allCases.first(where: { $0.bundleID == bid })
+            else { return }
+            Task { @MainActor [weak self] in
+                self?.handleAppTerminated(kind)
+            }
+        }
+
+        workspaceObservers = [launchObs, termObs]
+    }
+
+    private func handleAppTerminated(_ kind: AppKind) {
+        clearTargetState(forAppID: kind.rawValue)
+        if enabled.contains(kind.rawValue) {
+            setStatus("بسته", for: kind.rawValue)
+        }
+        updatePollingSchedule()
+    }
+
+    private func scheduleSettingsApply() {
+        settingsDebounceTask?.cancel()
+        settingsDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.saveSettings()
+            self.invalidateSources()
+            self.triggerTick(forceProbe: false)
         }
     }
 
     private func saveSettings() {
         if let data = try? JSONEncoder().encode(appSettings) {
             defaults.set(data, forKey: "appSettings")
+        }
+    }
+
+    private func invalidateSources() {
+        sources.removeAll(keepingCapacity: true)
+        let activeFonts = Set(
+            activeEnabledApps.compactMap { app -> String? in
+                let f = settings(for: app).fontFile
+                return f.isEmpty ? nil : f
+            }
+        )
+        Engine.pruneFontCache(keeping: activeFonts)
+    }
+
+    private func compiledSource(for app: TargetApp) -> (hash: String, source: String) {
+        let cfg = settings(for: app)
+        let hash = Engine.configHash(for: app.kind, font: cfg.fontFile, size: cfg.fontSize, rtl: rtl)
+        if let cached = sources[app.kind], cached.hash == hash {
+            return cached
+        }
+        let src = Engine.source(for: app.kind, font: cfg.fontFile, size: cfg.fontSize, rtl: rtl)
+        let entry = (hash: hash, source: src)
+        sources[app.kind] = entry
+        return entry
+    }
+
+    private func setStatus(_ value: String?, for appID: String) {
+        if status[appID] != value {
+            status[appID] = value
+        }
+    }
+
+    private func clearTargetState(forAppID appID: String) {
+        let keys = appIDByTarget.compactMap { $0.value == appID ? $0.key : nil }
+        for key in keys {
+            appliedHashByTarget.removeValue(forKey: key)
+            countByTarget.removeValue(forKey: key)
+            lastProbeByTarget.removeValue(forKey: key)
+            appIDByTarget.removeValue(forKey: key)
         }
     }
 
@@ -136,6 +264,7 @@ final class Store: ObservableObject {
             get: { self.settings(for: app).fontFile },
             set: { newValue in
                 var current = self.settings(for: app)
+                guard current.fontFile != newValue else { return }
                 current.fontFile = newValue
                 self.appSettings[app.id] = current
             }
@@ -147,6 +276,7 @@ final class Store: ObservableObject {
             get: { self.settings(for: app).fontSize },
             set: { newValue in
                 var current = self.settings(for: app)
+                guard current.fontSize != newValue else { return }
                 current.fontSize = newValue
                 self.appSettings[app.id] = current
             }
@@ -154,14 +284,15 @@ final class Store: ObservableObject {
     }
 
     func refreshApps() {
-        apps = Engine.discover()
-        var loaded: [String: NSImage] = [:]
-        for app in apps {
+        let discovered = Engine.discover()
+        if discovered != apps {
+            apps = discovered
+        }
+        for app in discovered where icons[app.id] == nil {
             if let img = Engine.icon(for: app) {
-                loaded[app.id] = img
+                icons[app.id] = img
             }
         }
-        icons = loaded
     }
 
     func icon(for app: TargetApp) -> NSImage? {
@@ -181,30 +312,50 @@ final class Store: ObservableObject {
     }
 
     func start() {
-        guard timer == nil else { return }
-        Task { await tick() }
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.tick() }
-        }
+        triggerTick(forceProbe: false)
     }
 
-    private func rebuild() {
-        var map: [AppKind: String] = [:]
-        for kind in AppKind.allCases {
-            let cfg = appSettings[kind.rawValue] ?? AppSettings()
-            map[kind] = Engine.source(for: kind, font: cfg.fontFile, size: cfg.fontSize, rtl: rtl)
+    private func updatePollingSchedule() {
+        let enabledApps = activeEnabledApps
+        let anyRunning = enabledApps.contains { Engine.isRunning($0) }
+
+        // Zero wakeups when no enabled app is running; NSWorkspace launch notification wakes us instantly.
+        guard anyRunning else {
+            timer?.invalidate()
+            timer = nil
+            timerInterval = 0
+            return
         }
-        sources = map
+
+        let allHealthy = enabledApps.allSatisfy { app in
+            !Engine.isRunning(app) || (status[app.id]?.hasPrefix("فعال") == true)
+        }
+        let desired = allHealthy ? Self.healthyPollInterval : Self.waitingPollInterval
+        if timer != nil && timerInterval == desired { return }
+
+        timer?.invalidate()
+        timerInterval = desired
+        let newTimer = Timer.scheduledTimer(withTimeInterval: desired, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.triggerTick(forceProbe: false)
+            }
+        }
+        newTimer.tolerance = desired * 0.3
+        timer = newTimer
     }
 
     func set(enabled on: Bool, app: TargetApp) {
         guard app.isInstalled else { return }
         if on {
             enabled.insert(app.id)
-            Task { await tick() }
+            triggerTick(forceProbe: false)
         } else {
             enabled.remove(app.id)
-            status[app.id] = nil
+            clearTargetState(forAppID: app.id)
+            sources.removeValue(forKey: app.kind)
+            setStatus(nil, for: app.id)
+            invalidateSources()
+            updatePollingSchedule()
         }
     }
 
@@ -212,26 +363,98 @@ final class Store: ObservableObject {
         apps.filter { $0.isInstalled && enabled.contains($0.id) }
     }
 
-    func tick() async {
+    func triggerTick(forceProbe: Bool = false) {
+        if isTicking {
+            pendingTick = true
+            if forceProbe { pendingForceProbe = true }
+            return
+        }
+        isTicking = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performTick(forceProbe: forceProbe)
+            self.isTicking = false
+            self.updatePollingSchedule()
+            if self.pendingTick {
+                let nextForce = self.pendingForceProbe
+                self.pendingTick = false
+                self.pendingForceProbe = false
+                self.triggerTick(forceProbe: nextForce)
+            }
+        }
+    }
+
+    private func performTick(forceProbe: Bool) async {
+        let now = Date()
+
         for app in activeEnabledApps {
             guard !busyAppIDs.contains(app.id) else { continue }
             guard Engine.isRunning(app) else {
-                status[app.id] = "بسته"
+                clearTargetState(forAppID: app.id)
+                setStatus("بسته", for: app.id)
                 continue
             }
+
             let targets = await Engine.targets(port: app.port)
+            let liveWS = Set(targets.map(\.ws))
+
+            // Prune targets that were closed in this app
+            for (ws, ownerID) in appIDByTarget where ownerID == app.id && !liveWS.contains(ws) {
+                appliedHashByTarget.removeValue(forKey: ws)
+                countByTarget.removeValue(forKey: ws)
+                lastProbeByTarget.removeValue(forKey: ws)
+                appIDByTarget.removeValue(forKey: ws)
+            }
+
             guard !targets.isEmpty else {
-                status[app.id] = "نیاز به ری‌استارت"
+                setStatus("نیاز به ری‌استارت", for: app.id)
                 continue
             }
-            guard let source = sources[app.kind] else { continue }
+
+            let compiled = compiledSource(for: app)
             var marked = 0
+
             for target in targets {
-                if let count = try? await Engine.inject(ws: target.ws, source: source) {
-                    marked += count
+                appIDByTarget[target.ws] = app.id
+                let appliedHash = appliedHashByTarget[target.ws]
+
+                if appliedHash != compiled.hash {
+                    // First injection for this target or settings changed -> send full source once.
+                    if let count = try? await Engine.inject(ws: target.ws, source: compiled.source) {
+                        appliedHashByTarget[target.ws] = compiled.hash
+                        countByTarget[target.ws] = count
+                        lastProbeByTarget[target.ws] = now
+                        marked += count
+                    }
+                } else {
+                    let lastProbe = lastProbeByTarget[target.ws] ?? .distantPast
+                    if forceProbe || now.timeIntervalSince(lastProbe) >= Self.probeInterval {
+                        // Tiny ~70-byte health probe; re-injects only if page navigated/reloaded.
+                        if let probeResult = try? await Engine.probe(ws: target.ws, hash: compiled.hash) {
+                            if probeResult < 0 {
+                                if let count = try? await Engine.inject(ws: target.ws, source: compiled.source) {
+                                    appliedHashByTarget[target.ws] = compiled.hash
+                                    countByTarget[target.ws] = count
+                                    lastProbeByTarget[target.ws] = now
+                                    marked += count
+                                }
+                            } else {
+                                countByTarget[target.ws] = probeResult
+                                lastProbeByTarget[target.ws] = now
+                                marked += probeResult
+                            }
+                        } else {
+                            // Transient error on target; clear so next tick re-checks cleanly.
+                            appliedHashByTarget.removeValue(forKey: target.ws)
+                            countByTarget.removeValue(forKey: target.ws)
+                        }
+                    } else {
+                        marked += countByTarget[target.ws] ?? 0
+                    }
                 }
             }
-            status[app.id] = marked > 0 ? "فعال · \(marked) بلوک" : "در انتظار محتوا"
+
+            setStatus(marked > 0 ? "فعال · \(marked) بلوک" : "در انتظار محتوا", for: app.id)
         }
     }
 
@@ -243,8 +466,8 @@ final class Store: ObservableObject {
             for app in activeEnabledApps {
                 await applySingle(app)
             }
-            await tick()
             busy = false
+            triggerTick(forceProbe: false)
         }
     }
 
@@ -256,20 +479,21 @@ final class Store: ObservableObject {
         Task {
             await applySingle(app)
             busyAppIDs.remove(app.id)
-            await tick()
+            triggerTick(forceProbe: false)
         }
     }
 
     private func applySingle(_ app: TargetApp) async {
-        status[app.id] = "در حال آماده‌سازی…"
+        clearTargetState(forAppID: app.id)
+        setStatus("در حال آماده‌سازی…", for: app.id)
         if Engine.isRunning(app) {
             if (await Engine.targets(port: app.port)).isEmpty {
-                status[app.id] = "در حال ری‌استارت…"
+                setStatus("در حال ری‌استارت…", for: app.id)
                 let ok = await Engine.restart(app)
-                if !ok { status[app.id] = "پورت دیباگ بالا نیامد" }
+                if !ok { setStatus("پورت دیباگ بالا نیامد", for: app.id) }
             }
         } else {
-            status[app.id] = "در حال اجرا…"
+            setStatus("در حال اجرا…", for: app.id)
             Engine.launch(app)
             for _ in 0..<15 {
                 try? await Task.sleep(nanoseconds: 250_000_000)
@@ -282,7 +506,7 @@ final class Store: ObservableObject {
 // MARK: - Settings Modal Window Controller
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
     private var window: NSWindow?
 
@@ -311,6 +535,7 @@ final class SettingsWindowController {
         win.isReleasedWhenClosed = false
         win.level = .floating
         win.backgroundColor = .windowBackgroundColor
+        win.delegate = self
         win.center()
 
         window = win
@@ -319,7 +544,13 @@ final class SettingsWindowController {
     }
 
     func close() {
-        window?.orderOut(nil)
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // Release the hosting view hierarchy when Settings is closed to keep idle RAM minimal.
+        window?.contentViewController = nil
+        window = nil
     }
 }
 
@@ -488,6 +719,7 @@ struct MenuBarView: View {
         .frame(width: 316)
         .task {
             store.refreshApps()
+            store.triggerTick(forceProbe: true)
             updater.check(silent: true)
         }
     }

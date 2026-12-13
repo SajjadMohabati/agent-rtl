@@ -23,21 +23,30 @@ final class Updater: ObservableObject {
     @Published var state: State = .idle
     @Published var dismissedVersion: String?
 
-    private lazy var directSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 15
-        return URLSession(configuration: config)
-    }()
+    private var isChecking = false
+    private var lastSilentCheck: Date?
+    private static let silentCheckCooldown: TimeInterval = 6 * 3600
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     }
 
     func check(silent: Bool = false) {
-        if !silent { state = .checking }
+        if isChecking { return }
+        if silent, let last = lastSilentCheck,
+            Date().timeIntervalSince(last) < Self.silentCheckCooldown
+        {
+            return
+        }
+        isChecking = true
+        if silent {
+            lastSilentCheck = Date()
+        } else {
+            state = .checking
+        }
+
         Task {
+            defer { isChecking = false }
             do {
                 guard let release = try await fetchLatestRelease() else {
                     if !silent { state = .upToDate }
@@ -66,11 +75,29 @@ final class Updater: ObservableObject {
         state = .idle
     }
 
+    /// Runs a one-shot ephemeral URLSession and immediately invalidates it so zero
+    /// CFNetwork/URLCache memory or threads stay resident between update checks.
+    private func performOneShot(_ request: URLRequest, bypassProxy: Bool) async throws -> (Data, URLResponse) {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 15
+        if bypassProxy {
+            config.connectionProxyDictionary = [:]
+        }
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request)
+    }
+
     private func perform(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
-            return try await URLSession.shared.data(for: request)
+            return try await performOneShot(request, bypassProxy: false)
         } catch {
-            return try await directSession.data(for: request)
+            return try await performOneShot(request, bypassProxy: true)
         }
     }
 

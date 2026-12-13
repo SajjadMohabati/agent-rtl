@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import base64
 import configparser
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,6 @@ import tempfile
 import time
 from typing import Optional
 from urllib.parse import urlparse
-import urllib.request
 
 
 class AppKind(str, Enum):
@@ -328,6 +328,53 @@ _NON_MAIN_MARKERS = (
 )
 
 
+_PID_CACHE: dict[str, list[int]] = {}
+
+
+def _pid_matches(
+    pid: int,
+    uid: int,
+    target_real: str,
+    target_name: str,
+    process_hints: tuple[str, ...],
+) -> bool:
+    proc_path = f"/proc/{pid}"
+    try:
+        if os.stat(proc_path).st_uid != uid:
+            return False
+        with open(f"{proc_path}/cmdline", "rb") as fh:
+            raw_cmd = fh.read()
+        if not raw_cmd:
+            return False
+        parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
+        if not parts:
+            return False
+        joined = " ".join(parts)
+        if any(marker in joined for marker in _NON_MAIN_MARKERS):
+            return False
+
+        cmd0 = parts[0]
+        cmd0_base = os.path.basename(cmd0).lower()
+        if target_name and cmd0_base == target_name:
+            return True
+
+        exe_link = ""
+        try:
+            exe_link = os.path.realpath(f"{proc_path}/exe")
+        except OSError:
+            pass
+
+        if target_real and exe_link == target_real:
+            return True
+        if exe_link and os.path.basename(exe_link).lower() in process_hints:
+            return True
+        if target_real and os.path.exists(cmd0) and os.path.realpath(cmd0) == target_real:
+            return True
+    except (OSError, PermissionError):
+        return False
+    return False
+
+
 def running_pids(app: TargetApp) -> list[int]:
     """Return PIDs of main Electron processes belonging to `app`."""
     if not app.is_installed:
@@ -338,52 +385,38 @@ def running_pids(app: TargetApp) -> list[int]:
     my_pid = os.getpid()
 
     pids: list[int] = []
-    proc_dir = Path("/proc")
-    for entry in proc_dir.iterdir():
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
-        if pid == my_pid:
-            continue
-        try:
-            if entry.stat().st_uid != uid:
-                continue
-            raw_cmd = (entry / "cmdline").read_bytes()
-            if not raw_cmd:
-                continue
-            parts = [p.decode("utf-8", errors="replace") for p in raw_cmd.split(b"\x00") if p]
-            if not parts:
-                continue
-            joined = " ".join(parts)
-            if any(marker in joined for marker in _NON_MAIN_MARKERS):
-                continue
-
-            exe_link = ""
-            try:
-                exe_link = os.path.realpath(entry / "exe")
-            except OSError:
-                pass
-
-            cmd0 = parts[0]
-            cmd0_base = os.path.basename(cmd0).lower()
-            cmd0_real = os.path.realpath(cmd0) if os.path.exists(cmd0) else ""
-
-            matched = False
-            if target_real and (exe_link == target_real or cmd0_real == target_real):
-                matched = True
-            elif target_name and cmd0_base == target_name:
-                matched = True
-            elif exe_link and os.path.basename(exe_link).lower() in app.process_hints:
-                matched = True
-
-            if matched:
-                pids.append(pid)
-        except (OSError, PermissionError):
-            continue
+    try:
+        with os.scandir("/proc") as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.isdigit():
+                    continue
+                pid = int(name)
+                if pid == my_pid:
+                    continue
+                if _pid_matches(pid, uid, target_real, target_name, app.process_hints):
+                    pids.append(pid)
+    except OSError:
+        pass
+    _PID_CACHE[app.id] = pids
     return pids
 
 
 def is_running(app: TargetApp) -> bool:
+    if not app.is_installed:
+        return False
+    cached = _PID_CACHE.get(app.id)
+    if cached:
+        uid = os.getuid()
+        target_real = os.path.realpath(app.exec_path) if app.exec_path else ""
+        target_name = os.path.basename(target_real).lower() if target_real else ""
+        alive = [
+            pid for pid in cached
+            if _pid_matches(pid, uid, target_real, target_name, app.process_hints)
+        ]
+        if alive:
+            _PID_CACHE[app.id] = alive
+            return True
     return bool(running_pids(app))
 
 
@@ -460,15 +493,22 @@ class Target:
 
 
 def targets(port: int) -> list[Target]:
-    url = f"http://127.0.0.1:{port}/json/list"
-    req = urllib.request.Request(url, method="GET")
+    conn: Optional[http.client.HTTPConnection] = None
     try:
-        # Bypass any system HTTP proxy for loopback DevTools connections
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=2.0) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
+        conn.request("GET", "/json/list", headers={"Connection": "close"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            return []
+        data = json.loads(resp.read().decode("utf-8"))
     except Exception:
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     if not isinstance(data, list):
         return []
@@ -493,6 +533,15 @@ def targets(port: int) -> list[Target]:
     return out
 
 
+def _xor_mask(data: bytes, mask_key: bytes) -> bytes:
+    """C-speed WebSocket XOR masking using pure Python stdlib big-int operations."""
+    length = len(data)
+    if not length:
+        return b""
+    repeated = (mask_key * ((length + 3) // 4))[:length]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(repeated, "big")).to_bytes(length, "big")
+
+
 class CDPClient:
     """Minimal synchronous RFC 6455 WebSocket client for single-request Runtime.evaluate."""
 
@@ -506,6 +555,10 @@ class CDPClient:
 
         self._sock = socket.create_connection((host, port), timeout=timeout)
         self._sock.settimeout(timeout)
+        try:
+            self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self._next_id = 1
         self._buf = bytearray()
         self._handshake(host, port, path)
@@ -541,7 +594,6 @@ class CDPClient:
             hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
         ).decode("ascii")
         if expected_accept not in headers_raw:
-            # Verify case-insensitively
             accept_ok = False
             for line in headers_raw.split("\r\n")[1:]:
                 if line.lower().startswith("sec-websocket-accept:") and expected_accept in line:
@@ -574,10 +626,8 @@ class CDPClient:
             header.extend(struct.pack("!Q", length))
         header.extend(mask_key)
 
-        masked = bytearray(payload)
-        for i in range(length):
-            masked[i] ^= mask_key[i & 3]
-        self._sock.sendall(bytes(header) + bytes(masked))
+        masked = _xor_mask(payload, mask_key)
+        self._sock.sendall(bytes(header) + masked)
 
     def _recv_message(self) -> Optional[str]:
         fragments: list[bytes] = []
@@ -598,10 +648,7 @@ class CDPClient:
             mask_key = self._recv_exact(4) if masked else b""
             payload = self._recv_exact(length)
             if masked:
-                unmasked = bytearray(payload)
-                for i in range(length):
-                    unmasked[i] ^= mask_key[i & 3]
-                payload = bytes(unmasked)
+                payload = _xor_mask(payload, mask_key)
 
             if opcode == 0x8:  # Close
                 return None
@@ -667,9 +714,29 @@ def inject(ws_url: str, source: str) -> int:
         client.close()
 
 
+def probe(ws_url: str, cfg_hash: str) -> int:
+    """Ultra-lightweight (~70 byte) health probe for an already-injected target."""
+    expr = f"(function(){{var a=window.__agentRtl;return a&&a.h==={json.dumps(cfg_hash)}?a.count():-1;}})()"
+    client = CDPClient(ws_url, timeout=2.0)
+    try:
+        return client.evaluate(expr)
+    finally:
+        client.close()
+
+
 # MARK: - CSS & Script Generation
 
 _FONT_FACE_CACHE: dict[str, str] = {}
+
+
+def prune_font_cache(keep_fonts: set[str]) -> None:
+    stale = [k for k in _FONT_FACE_CACHE if k not in keep_fonts]
+    for k in stale:
+        _FONT_FACE_CACHE.pop(k, None)
+
+
+def config_hash(app: AppKind, font: str, size: float, rtl: bool) -> str:
+    return f"{app.value}:{font}:{int(size)}:{1 if rtl else 0}"
 
 
 def font_face(name: str) -> str:
@@ -825,15 +892,39 @@ textarea[data-agent-rtl],
 
 
 INJECTOR_SCRIPT = r"""(function (options) {
+  if (window.__agentRtl && typeof window.__agentRtl.update === 'function') {
+    return window.__agentRtl.update(options);
+  }
+
   var css = options.css;
+  var currentHash = options.hash || '';
+  var currentRtl = !!options.rtl;
 
   var PROSE_SEL = 'p,li,h1,h2,h3,h4,h5,h6,blockquote,td,th,dd,dt,figcaption,summary,textarea,input[type="text"],input[type="search"],[contenteditable="true"]';
   var LEAF_SEL = 'span,a,button,div,label';
   var SKIP_ANCESTOR = 'pre,code,kbd,samp,.monaco-editor,.cm-editor,.xterm,svg,script,style,noscript';
   var BLOCK_CHILD_SEL = 'p,div,ul,ol,li,h1,h2,h3,h4,h5,h6,blockquote,pre,table,section,article,nav,aside,header,footer,main,form';
 
+  var SKIP_TAGS = {
+    PRE: 1, CODE: 1, KBD: 1, SAMP: 1, SVG: 1, SCRIPT: 1, STYLE: 1, NOSCRIPT: 1
+  };
+
   var RTL_RE = /[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/;
   var LTR_RE = /[A-Za-z\u00C0-\u02AF\u0370-\u058F]/;
+  var TOKEN_STRIP_RE = /\b(?:https?:\/\/\S+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[A-Z0-9_=-]*|[A-Za-z0-9]+_[A-Za-z0-9_]+)\b/g;
+
+  var trackedRoots = [];
+  var pendingAdded = new Set();
+  var pendingText = new Set();
+  var flushTimer = 0;
+
+  function trackRoot(root) {
+    if (!root) return;
+    for (var i = 0; i < trackedRoots.length; i++) {
+      if (trackedRoots[i] === root) return;
+    }
+    trackedRoots.push(root);
+  }
 
   function ensureStyle(root) {
     if (!root) return;
@@ -850,10 +941,10 @@ INJECTOR_SCRIPT = r"""(function (options) {
 
   function dirOf(text) {
     if (!text) return null;
-    var prose = text.replace(
-      /\b(?:https?:\/\/\S+|[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+|[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8}|[a-z]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[A-Z0-9_=-]*|[A-Za-z0-9]+_[A-Za-z0-9_]+)\b/g,
-      ' '
-    );
+    if (!RTL_RE.test(text)) {
+      return LTR_RE.test(text) ? 'ltr' : null;
+    }
+    var prose = text.replace(TOKEN_STRIP_RE, ' ');
     var rtlCount = 0;
     var ltrCount = 0;
     var firstStrong = null;
@@ -873,6 +964,17 @@ INJECTOR_SCRIPT = r"""(function (options) {
     return rtlCount >= ltrCount * 0.3 ? 'rtl' : 'ltr';
   }
 
+  function isSkippedChild(child) {
+    if (SKIP_TAGS[child.tagName]) return true;
+    var cls = child.className;
+    if (typeof cls === 'string' && cls.length > 0) {
+      if (cls.indexOf('monaco-editor') !== -1 || cls.indexOf('cm-editor') !== -1 || cls.indexOf('xterm') !== -1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function extractText(el) {
     var tag = el.tagName;
     if (tag === 'TEXTAREA' || tag === 'INPUT') {
@@ -884,15 +986,12 @@ INJECTOR_SCRIPT = r"""(function (options) {
       var children = node.childNodes;
       for (var i = 0; i < children.length; i++) {
         var child = children[i];
-        if (child.nodeType === 3) {
+        var nt = child.nodeType;
+        if (nt === 3) {
           out += child.textContent;
-        } else if (child.nodeType === 1) {
-          if (child.matches && child.matches('pre,code,kbd,samp,svg,script,style,.monaco-editor,.cm-editor,.xterm')) {
-            continue;
-          }
-          if (isListItem && (child.tagName === 'UL' || child.tagName === 'OL')) {
-            continue;
-          }
+        } else if (nt === 1) {
+          if (isSkippedChild(child)) continue;
+          if (isListItem && (child.tagName === 'UL' || child.tagName === 'OL')) continue;
           walk(child);
         }
       }
@@ -970,15 +1069,22 @@ INJECTOR_SCRIPT = r"""(function (options) {
     }
   }
 
-  function markRoot(root) {
+  function markRoot(root, scanShadowAll) {
     if (!root) return;
     if (root.nodeType === 9 || root.nodeType === 11) {
+      trackRoot(root);
       ensureStyle(root);
     }
     var scope = root.nodeType === 9 ? root.documentElement : root;
     if (!scope || !scope.querySelectorAll) return;
 
     if (scope.nodeType === 1) {
+      if (SKIP_TAGS[scope.tagName]) return;
+      if (scope.closest && scope.closest(SKIP_ANCESTOR)) return;
+      if (scope.shadowRoot) {
+        markRoot(scope.shadowRoot, true);
+        observeRoot(scope.shadowRoot);
+      }
       if (scope.matches && scope.matches(PROSE_SEL)) {
         labelProse(scope);
       } else if (scope.matches && scope.matches(LEAF_SEL)) {
@@ -986,36 +1092,41 @@ INJECTOR_SCRIPT = r"""(function (options) {
       }
     }
 
-    var prose = scope.querySelectorAll(PROSE_SEL);
-    for (var i = 0; i < prose.length; i++) labelProse(prose[i]);
+    if (scope.childElementCount > 0 || root.nodeType === 9 || root.nodeType === 11) {
+      var prose = scope.querySelectorAll(PROSE_SEL);
+      for (var i = 0; i < prose.length; i++) labelProse(prose[i]);
 
-    var leaves = scope.querySelectorAll(LEAF_SEL);
-    for (var j = 0; j < leaves.length; j++) labelLeafRTL(leaves[j]);
+      var leaves = scope.querySelectorAll(LEAF_SEL);
+      for (var j = 0; j < leaves.length; j++) labelLeafRTL(leaves[j]);
 
-    var all = scope.querySelectorAll('*');
-    for (var k = 0; k < all.length; k++) {
-      if (all[k].shadowRoot) {
-        markRoot(all[k].shadowRoot);
-        observeRoot(all[k].shadowRoot);
-      }
-    }
-
-    var iframes = scope.querySelectorAll('iframe');
-    for (var f = 0; f < iframes.length; f++) {
-      try {
-        var idoc = iframes[f].contentDocument;
-        if (idoc && idoc.documentElement) {
-          markRoot(idoc);
-          observeRoot(idoc);
+      if (scanShadowAll) {
+        var all = scope.querySelectorAll('*');
+        for (var k = 0; k < all.length; k++) {
+          if (all[k].shadowRoot) {
+            markRoot(all[k].shadowRoot, true);
+            observeRoot(all[k].shadowRoot);
+          }
         }
-      } catch (e) {}
+      }
+
+      var iframes = scope.querySelectorAll('iframe');
+      for (var f = 0; f < iframes.length; f++) {
+        try {
+          var idoc = iframes[f].contentDocument;
+          if (idoc && idoc.documentElement) {
+            markRoot(idoc, true);
+            observeRoot(idoc);
+          }
+        } catch (e) {}
+      }
     }
   }
 
   function handleTextChange(node) {
     if (!node) return;
     var el = node.nodeType === 3 ? node.parentElement : node;
-    if (!el || el.nodeType !== 1) return;
+    if (!el || el.nodeType !== 1 || !el.isConnected) return;
+    if (el.closest && el.closest(SKIP_ANCESTOR)) return;
     var editable = el.closest && el.closest('[contenteditable="true"]');
     if (editable) {
       var block = el.closest('p, div, li');
@@ -1034,29 +1145,58 @@ INJECTOR_SCRIPT = r"""(function (options) {
     }
   }
 
+  function flushMutations() {
+    flushTimer = 0;
+    if (pendingAdded.size > 0) {
+      pendingAdded.forEach(function (el) {
+        if (el.isConnected) markRoot(el, false);
+      });
+      pendingAdded.clear();
+    }
+    if (pendingText.size > 0) {
+      pendingText.forEach(function (node) {
+        handleTextChange(node);
+      });
+      pendingText.clear();
+    }
+  }
+
+  function scheduleFlush() {
+    if (flushTimer) return;
+    flushTimer = setTimeout(flushMutations, 40);
+  }
+
   function observeRoot(root) {
     if (!root || root.__agentRtlObserved) return;
     root.__agentRtlObserved = true;
+    trackRoot(root);
 
     var target = root.nodeType === 9 ? root.documentElement : root;
     if (!target) return;
 
     var obs = new MutationObserver(function (records) {
+      var queued = false;
       for (var i = 0; i < records.length; i++) {
         var rec = records[i];
         if (rec.type === 'characterData') {
-          handleTextChange(rec.target);
+          pendingText.add(rec.target);
+          queued = true;
         } else if (rec.addedNodes && rec.addedNodes.length) {
           for (var j = 0; j < rec.addedNodes.length; j++) {
             var added = rec.addedNodes[j];
             if (added.nodeType === 1) {
-              markRoot(added);
+              if (!SKIP_TAGS[added.tagName]) {
+                pendingAdded.add(added);
+                queued = true;
+              }
             } else if (added.nodeType === 3) {
-              handleTextChange(added);
+              pendingText.add(added);
+              queued = true;
             }
           }
         }
       }
+      if (queued) scheduleFlush();
     });
     obs.observe(target, { childList: true, subtree: true, characterData: true });
 
@@ -1077,26 +1217,66 @@ INJECTOR_SCRIPT = r"""(function (options) {
     }, true);
   }
 
-  markRoot(document);
-  observeRoot(document);
-
-  var count = document.querySelectorAll('[data-agent-rtl]').length;
-  var iframes = document.querySelectorAll('iframe');
-  for (var f = 0; f < iframes.length; f++) {
-    try {
-      if (iframes[f].contentDocument) {
-        count += iframes[f].contentDocument.querySelectorAll('[data-agent-rtl]').length;
-      }
-    } catch (e) {}
+  function countMarked() {
+    var total = 0;
+    var alive = [];
+    for (var i = 0; i < trackedRoots.length; i++) {
+      var r = trackedRoots[i];
+      try {
+        var connected = r.nodeType === 9 ? !!r.documentElement : r.isConnected;
+        if (!connected) continue;
+        alive.push(r);
+        var scope = r.nodeType === 9 ? r.documentElement : r;
+        if (scope && scope.querySelectorAll) {
+          total += scope.querySelectorAll('[data-agent-rtl]').length;
+        }
+      } catch (e) {}
+    }
+    trackedRoots = alive;
+    return total;
   }
-  return count;
+
+  function update(newOptions) {
+    var nextHash = newOptions.hash || '';
+    var nextRtl = !!newOptions.rtl;
+    css = newOptions.css;
+    currentHash = nextHash;
+    window.__agentRtl.h = nextHash;
+
+    for (var i = 0; i < trackedRoots.length; i++) {
+      try {
+        ensureStyle(trackedRoots[i]);
+      } catch (e) {}
+    }
+
+    if (nextRtl !== currentRtl) {
+      currentRtl = nextRtl;
+      markRoot(document, false);
+    }
+    return countMarked();
+  }
+
+  window.__agentRtl = {
+    h: currentHash,
+    update: update,
+    count: countMarked
+  };
+
+  markRoot(document, true);
+  observeRoot(document);
+  return countMarked();
 })"""
 
 
 def build_source(app: AppKind, font: str, size: float, rtl: bool) -> str:
     css_text = build_css(app, font, size, rtl)
     options = json.dumps(
-        {"app": app.value, "rtl": rtl, "css": css_text},
+        {
+            "app": app.value,
+            "rtl": rtl,
+            "hash": config_hash(app, font, size, rtl),
+            "css": css_text,
+        },
         ensure_ascii=False,
     )
     return f"({INJECTOR_SCRIPT})({options})"

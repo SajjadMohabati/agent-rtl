@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import os
@@ -232,8 +233,17 @@ def create_tray_icon(light_foreground: bool = True) -> QIcon:
     return icon
 
 
+_VECTOR_PIXMAP_CACHE: dict[tuple[str, int, int], QPixmap] = {}
+_APP_ICON_CACHE: dict[tuple[str, Optional[str], int, bool], QPixmap] = {}
+
+
 def draw_vector_pixmap(kind: str, size: int, color: QColor) -> QPixmap:
     """Draw crisp SF-style vector symbols at high DPI without ugly system emoji."""
+    cache_key = (kind, size, color.rgba())
+    cached = _VECTOR_PIXMAP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     dpr = 2
     px = size * dpr
     pm = QPixmap(px, px)
@@ -310,6 +320,8 @@ def draw_vector_pixmap(kind: str, size: int, color: QColor) -> QPixmap:
 
     p.end()
     pm.setDevicePixelRatio(dpr)
+    if len(_VECTOR_PIXMAP_CACHE) < 128:
+        _VECTOR_PIXMAP_CACHE[cache_key] = pm
     return pm
 
 
@@ -324,35 +336,46 @@ def _chevron_icon_path(theme: Theme) -> str:
 
 
 def load_app_icon_pixmap(app: TargetApp, size: int, theme: Theme) -> QPixmap:
+    cache_key = (app.id, app.icon_name_or_path, size, theme.dark)
+    cached = _APP_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    result: Optional[QPixmap] = None
     if app.icon_name_or_path:
         p = Path(app.icon_name_or_path)
         if p.is_file():
             pm = QPixmap(str(p))
             if not pm.isNull():
-                return _rounded_pixmap(pm, size, max(5, size // 4))
-        qicon = QIcon.fromTheme(app.icon_name_or_path)
-        if not qicon.isNull():
-            pm = qicon.pixmap(QSize(size, size))
-            if not pm.isNull():
-                return _rounded_pixmap(pm, size, max(5, size // 4))
+                result = _rounded_pixmap(pm, size, max(5, size // 4))
+        if result is None:
+            qicon = QIcon.fromTheme(app.icon_name_or_path)
+            if not qicon.isNull():
+                pm = qicon.pixmap(QSize(size, size))
+                if not pm.isNull():
+                    result = _rounded_pixmap(pm, size, max(5, size // 4))
 
-    pm = QPixmap(size, size)
-    pm.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pm)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(theme.q_circle_bg)
-    radius = max(5, size // 4)
-    painter.drawRoundedRect(QRectF(0, 0, size, size), radius, radius)
-    painter.setPen(theme.q_text_secondary)
-    font = QFont()
-    font.setPixelSize(int(size * 0.48))
-    font.setBold(True)
-    painter.setFont(font)
-    letter = "A" if app.kind is AppKind.ANTIGRAVITY else "C"
-    painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, letter)
-    painter.end()
-    return pm
+    if result is None:
+        pm = QPixmap(size, size)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.q_circle_bg)
+        radius = max(5, size // 4)
+        painter.drawRoundedRect(QRectF(0, 0, size, size), radius, radius)
+        painter.setPen(theme.q_text_secondary)
+        font = QFont()
+        font.setPixelSize(int(size * 0.48))
+        font.setBold(True)
+        painter.setFont(font)
+        letter = "A" if app.kind is AppKind.ANTIGRAVITY else "C"
+        painter.drawText(QRectF(0, 0, size, size), Qt.AlignmentFlag.AlignCenter, letter)
+        painter.end()
+        result = pm
+
+    _APP_ICON_CACHE[cache_key] = result
+    return result
 
 
 def _rounded_pixmap(src: QPixmap, size: int, radius: int) -> QPixmap:
@@ -410,6 +433,11 @@ class Store(QObject):
     _app_status_sig = pyqtSignal(str, str, bool)
     _update_done = pyqtSignal(object, object)
 
+    _PROBE_INTERVAL_SEC = 15.0
+    _HEALTHY_POLL_MS = 5000
+    _WAITING_POLL_MS = 4000
+    _SILENT_UPDATE_COOLDOWN_SEC = 6 * 3600
+
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self.apps: list[TargetApp] = []
@@ -427,10 +455,22 @@ class Store(QObject):
         self.available_release: Optional[ReleaseInfo] = None
         self.dismissed_version: Optional[str] = None
 
-        self._sources: dict[AppKind, str] = {}
+        self._sources: dict[AppKind, tuple[str, str]] = {}
         self._lock = threading.Lock()
         self._tick_running = False
+        self._pending_tick = False
+        self._pending_force_probe = False
         self._checking_update = False
+        self._last_silent_update_check = 0.0
+
+        # Per-target injection state (guarded by _lock, owned by worker thread)
+        self._applied_hash_by_target: dict[str, str] = {}
+        self._count_by_target: dict[str, int] = {}
+        self._last_probe_by_target: dict[str, float] = {}
+        self._app_id_by_target: dict[str, str] = {}
+
+        # Reusable small thread pool (eliminates per-tick OS thread creation churn)
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-rtl")
 
         self._tick_done.connect(self._finish_tick, Qt.ConnectionType.QueuedConnection)
         self._apply_all_done.connect(self._finish_apply_all, Qt.ConnectionType.QueuedConnection)
@@ -440,17 +480,26 @@ class Store(QObject):
 
         self._load_settings()
         self.refresh_apps(emit=False)
-        self._rebuild_sources()
 
         self._timer = QTimer(self)
-        self._timer.setInterval(1500)
-        self._timer.timeout.connect(self.trigger_tick)
+        self._timer.setInterval(self._HEALTHY_POLL_MS)
+        self._timer.timeout.connect(lambda: self.trigger_tick(force_probe=False))
+
+        self._settings_debounce = QTimer(self)
+        self._settings_debounce.setSingleShot(True)
+        self._settings_debounce.setInterval(150)
+        self._settings_debounce.timeout.connect(self._apply_debounced_settings)
 
     def start(self) -> None:
-        if not self._timer.isActive():
-            self.trigger_tick()
-            self._timer.start()
+        self._update_polling_schedule()
+        if self.active_enabled_apps:
+            self.trigger_tick(force_probe=False)
         self.check_updates(silent=True)
+
+    def shutdown(self) -> None:
+        self._timer.stop()
+        self._settings_debounce.stop()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     # -- Persistence --
 
@@ -492,13 +541,57 @@ class Store(QObject):
         except Exception:
             pass
 
-    def _rebuild_sources(self) -> None:
-        sources: dict[AppKind, str] = {}
-        for kind in AppKind:
-            cfg = self.app_settings.get(kind.value, AppSettings())
-            sources[kind] = engine.build_source(kind, cfg.font_file, cfg.font_size, self.rtl)
+    def _invalidate_sources(self) -> None:
         with self._lock:
-            self._sources = sources
+            self._sources.clear()
+        active_fonts = {
+            self.settings_for(a).font_file
+            for a in self.active_enabled_apps
+            if self.settings_for(a).font_file
+        }
+        engine.prune_font_cache(active_fonts)
+
+    def _compiled_source(self, app: TargetApp, cfg: AppSettings, rtl: bool) -> tuple[str, str]:
+        cfg_hash = engine.config_hash(app.kind, cfg.font_file, cfg.font_size, rtl)
+        with self._lock:
+            cached = self._sources.get(app.kind)
+            if cached is not None and cached[0] == cfg_hash:
+                return cached
+        src = engine.build_source(app.kind, cfg.font_file, cfg.font_size, rtl)
+        entry = (cfg_hash, src)
+        with self._lock:
+            self._sources[app.kind] = entry
+        return entry
+
+    def _clear_target_state(self, app_id: str) -> None:
+        with self._lock:
+            keys = [ws for ws, owner in self._app_id_by_target.items() if owner == app_id]
+            for ws in keys:
+                self._applied_hash_by_target.pop(ws, None)
+                self._count_by_target.pop(ws, None)
+                self._last_probe_by_target.pop(ws, None)
+                self._app_id_by_target.pop(ws, None)
+
+    def _apply_debounced_settings(self) -> None:
+        self._save_settings()
+        self._invalidate_sources()
+        self.trigger_tick(force_probe=False)
+
+    def _update_polling_schedule(self) -> None:
+        enabled_apps = self.active_enabled_apps
+        if not enabled_apps:
+            if self._timer.isActive():
+                self._timer.stop()
+            return
+        all_healthy = all(
+            (self.status.get(a.id) or "").startswith("فعال")
+            for a in enabled_apps
+        )
+        desired = self._HEALTHY_POLL_MS if all_healthy else self._WAITING_POLL_MS
+        if self._timer.interval() != desired:
+            self._timer.setInterval(desired)
+        if not self._timer.isActive():
+            self._timer.start()
 
     # -- Accessors & Mutators --
 
@@ -511,9 +604,9 @@ class Store(QObject):
             return
         self.app_settings[app.id] = AppSettings(font_file=font_file, font_size=cfg.font_size)
         self._save_settings()
-        self._rebuild_sources()
+        self._invalidate_sources()
         self.changed.emit()
-        self.trigger_tick()
+        self.trigger_tick(force_probe=False)
 
     def set_font_size(self, app: TargetApp, size: int) -> None:
         size = max(11, min(24, int(size)))
@@ -521,17 +614,15 @@ class Store(QObject):
         if cfg.font_size == size:
             return
         self.app_settings[app.id] = AppSettings(font_file=cfg.font_file, font_size=size)
-        self._save_settings()
-        self._rebuild_sources()
         self.changed.emit()
-        self.trigger_tick()
+        self._settings_debounce.start()
 
     def toggle_rtl(self) -> None:
         self.rtl = not self.rtl
         self._save_settings()
-        self._rebuild_sources()
+        self._invalidate_sources()
         self.changed.emit()
-        self.trigger_tick()
+        self.trigger_tick(force_probe=False)
 
     def set_enabled(self, app: TargetApp, on: bool) -> None:
         if not app.is_installed:
@@ -540,13 +631,17 @@ class Store(QObject):
             self.enabled.add(app.id)
             self.error_notes.pop(app.id, None)
             self._save_settings()
+            self._update_polling_schedule()
             self.changed.emit()
-            self.trigger_tick()
+            self.trigger_tick(force_probe=False)
         else:
             self.enabled.discard(app.id)
             self.status.pop(app.id, None)
             self.error_notes.pop(app.id, None)
+            self._clear_target_state(app.id)
+            self._invalidate_sources()
             self._save_settings()
+            self._update_polling_schedule()
             self.changed.emit()
 
     @property
@@ -575,41 +670,94 @@ class Store(QObject):
         if emit:
             self.changed.emit()
 
-    # -- Tick / Injection --
+    # -- Tick / Smart State-Tracked Injection --
 
-    def trigger_tick(self) -> None:
+    def trigger_tick(self, force_probe: bool = False) -> None:
         if self._tick_running:
+            self._pending_tick = True
+            if force_probe:
+                self._pending_force_probe = True
             return
         apps_snapshot = list(self.active_enabled_apps)
         if not apps_snapshot:
+            self._update_polling_schedule()
             return
         busy_snapshot = set(self.busy_app_ids)
         errors_snapshot = dict(self.error_notes)
-        with self._lock:
-            sources_snapshot = dict(self._sources)
+        settings_snapshot = {
+            a.id: AppSettings(self.settings_for(a).font_file, self.settings_for(a).font_size)
+            for a in apps_snapshot
+        }
+        rtl_snapshot = self.rtl
 
         self._tick_running = True
 
         def worker() -> None:
             updates: dict[str, str] = {}
+            now = time.monotonic()
             try:
                 for app in apps_snapshot:
                     if app.id in busy_snapshot:
                         continue
                     tgts = engine.targets(app.port)
+                    live_ws = {t.ws for t in tgts}
+
+                    # Prune closed targets for this app
+                    with self._lock:
+                        stale = [
+                            ws for ws, owner in self._app_id_by_target.items()
+                            if owner == app.id and ws not in live_ws
+                        ]
+                        for ws in stale:
+                            self._applied_hash_by_target.pop(ws, None)
+                            self._count_by_target.pop(ws, None)
+                            self._last_probe_by_target.pop(ws, None)
+                            self._app_id_by_target.pop(ws, None)
+
                     if tgts:
-                        source = sources_snapshot.get(app.kind)
-                        if not source:
-                            continue
+                        cfg = settings_snapshot[app.id]
+                        cfg_hash, source = self._compiled_source(app, cfg, rtl_snapshot)
                         marked = 0
                         for t in tgts:
-                            try:
-                                marked += max(engine.inject(t.ws, source), 0)
-                            except Exception:
-                                pass
+                            with self._lock:
+                                self._app_id_by_target[t.ws] = app.id
+                                applied_hash = self._applied_hash_by_target.get(t.ws)
+                                last_probe = self._last_probe_by_target.get(t.ws, 0.0)
+                                cached_count = self._count_by_target.get(t.ws, 0)
+
+                            if applied_hash != cfg_hash:
+                                try:
+                                    count = max(engine.inject(t.ws, source), 0)
+                                    with self._lock:
+                                        self._applied_hash_by_target[t.ws] = cfg_hash
+                                        self._count_by_target[t.ws] = count
+                                        self._last_probe_by_target[t.ws] = now
+                                    marked += count
+                                except Exception:
+                                    pass
+                            elif force_probe or (now - last_probe) >= self._PROBE_INTERVAL_SEC:
+                                try:
+                                    probe_res = engine.probe(t.ws, cfg_hash)
+                                    if probe_res < 0:
+                                        count = max(engine.inject(t.ws, source), 0)
+                                    else:
+                                        count = probe_res
+                                    with self._lock:
+                                        self._applied_hash_by_target[t.ws] = cfg_hash
+                                        self._count_by_target[t.ws] = count
+                                        self._last_probe_by_target[t.ws] = now
+                                    marked += count
+                                except Exception:
+                                    with self._lock:
+                                        self._applied_hash_by_target.pop(t.ws, None)
+                                        self._count_by_target.pop(t.ws, None)
+                            else:
+                                marked += cached_count
+
                         updates[app.id] = f"فعال · {marked} بلوک" if marked > 0 else "در انتظار محتوا"
                         continue
 
+                    self._clear_target_state(app.id)
                     if not engine.is_running(app):
                         updates[app.id] = errors_snapshot.get(app.id) or "بسته"
                     else:
@@ -617,7 +765,7 @@ class Store(QObject):
             finally:
                 self._tick_done.emit(updates)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._executor.submit(worker)
 
     def _finish_tick(self, updates: dict[str, str]) -> None:
         self._tick_running = False
@@ -629,8 +777,14 @@ class Store(QObject):
                 if self.status.get(app_id) != msg:
                     self.status[app_id] = msg
                     changed = True
+        self._update_polling_schedule()
         if changed:
             self.changed.emit()
+        if self._pending_tick:
+            next_force = self._pending_force_probe
+            self._pending_tick = False
+            self._pending_force_probe = False
+            self.trigger_tick(force_probe=next_force)
 
     # -- Apply & Launch --
 
@@ -650,12 +804,12 @@ class Store(QObject):
             finally:
                 self._apply_all_done.emit()
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._executor.submit(worker)
 
     def _finish_apply_all(self) -> None:
         self.busy = False
         self.changed.emit()
-        self.trigger_tick()
+        self.trigger_tick(force_probe=False)
 
     def apply_app(self, app: TargetApp) -> None:
         if not app.is_installed or self.is_busy(app):
@@ -672,12 +826,12 @@ class Store(QObject):
             finally:
                 self._apply_app_done.emit(app.id)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._executor.submit(worker)
 
     def _finish_apply_app(self, app_id: str) -> None:
         self.busy_app_ids.discard(app_id)
         self.changed.emit()
-        self.trigger_tick()
+        self.trigger_tick(force_probe=False)
 
     def _apply_status_on_main(self, app_id: str, text: str, is_error: bool) -> None:
         if is_error:
@@ -688,6 +842,7 @@ class Store(QObject):
         self.changed.emit()
 
     def _apply_single_sync(self, app: TargetApp) -> None:
+        self._clear_target_state(app.id)
         self._app_status_sig.emit(app.id, "در حال آماده‌سازی…", False)
         if engine.is_running(app):
             if not engine.targets(app.port):
@@ -712,8 +867,13 @@ class Store(QObject):
     def check_updates(self, silent: bool = False) -> None:
         if self._checking_update:
             return
+        now = time.monotonic()
+        if silent and self._last_silent_update_check > 0.0 and (now - self._last_silent_update_check) < self._SILENT_UPDATE_COOLDOWN_SEC:
+            return
         self._checking_update = True
-        if not silent:
+        if silent:
+            self._last_silent_update_check = now
+        else:
             self.update_state = UpdateState.CHECKING
             self.updater_changed.emit()
 
@@ -737,7 +897,7 @@ class Store(QObject):
             finally:
                 self._update_done.emit(new_state, rel_out)
 
-        threading.Thread(target=worker, daemon=True).start()
+        self._executor.submit(worker)
 
     def _finish_update_check(self, new_state: object, release: object) -> None:
         self._checking_update = False
@@ -1346,7 +1506,9 @@ class SettingsDialog(QDialog):
         bottom.addWidget(close_btn)
         root.addLayout(bottom)
 
-    def _refresh(self) -> None:
+    def _refresh(self, force: bool = False) -> None:
+        if not force and not self.isVisible():
+            return
         t = current_theme()
         for app in self.store.apps:
             cfg = self.store.settings_for(app)
@@ -1419,6 +1581,11 @@ class SettingsDialog(QDialog):
         else:
             self.store.check_updates(silent=False)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh(force=True)
+        self._refresh_updater()
+
 
 # MARK: - Popover Main Panel
 
@@ -1430,6 +1597,8 @@ class PopoverWindow(QWidget):
         self._settings_dialog: Optional[SettingsDialog] = None
         self._drag_offset: Optional[QPoint] = None
         self._app_rows: list[AppRowWidget] = []
+        self._dirty: bool = True
+        self._applied_theme_dark: Optional[bool] = None
 
         self.setWindowTitle("Agent RTL")
         self.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
@@ -1442,9 +1611,9 @@ class PopoverWindow(QWidget):
         self.setFixedWidth(342)
 
         self._build_ui()
-        self.store.changed.connect(self._refresh)
+        self.store.changed.connect(self._on_store_changed)
         self.store.updater_changed.connect(self._refresh_update_banner)
-        self._refresh()
+        self._refresh(force=True)
         self._refresh_update_banner()
 
     def _build_ui(self) -> None:
@@ -1636,57 +1805,106 @@ class PopoverWindow(QWidget):
                 div.setFixedHeight(1)
                 self.apps_card_layout.addWidget(div)
 
-    def _refresh(self) -> None:
+    def _on_store_changed(self) -> None:
+        if not self.isVisible():
+            self._dirty = True
+            return
+        self._refresh(force=False)
+
+    def _refresh(self, force: bool = False) -> None:
+        if not force and not self.isVisible():
+            self._dirty = True
+            return
+        self._dirty = False
         t = current_theme()
+        theme_changed = self._applied_theme_dark != t.dark
+        self._applied_theme_dark = t.dark
+
         if [r.target_app for r in self._app_rows] != self.store.apps:
             self._rebuild_app_rows()
 
-        self.container.setStyleSheet(
-            f"""
-            QFrame#popoverContainer {{
-                background: {t.window_bg};
-                border: 1px solid {t.window_border};
-                border-radius: 14px;
-            }}
-            QFrame#appsCard {{
-                background: {t.card_bg};
-                border: 1px solid {t.card_border};
-                border-radius: 11px;
-            }}
-            QFrame#divider {{
-                background: {t.divider};
-                border: none;
-            }}
-            QLabel {{
-                background: transparent;
-                border: none;
-            }}
+        if theme_changed:
+            self.container.setStyleSheet(
+                f"""
+                QFrame#popoverContainer {{
+                    background: {t.window_bg};
+                    border: 1px solid {t.window_border};
+                    border-radius: 14px;
+                }}
+                QFrame#appsCard {{
+                    background: {t.card_bg};
+                    border: 1px solid {t.card_border};
+                    border-radius: 11px;
+                }}
+                QFrame#divider {{
+                    background: {t.divider};
+                    border: none;
+                }}
+                QLabel {{
+                    background: transparent;
+                    border: none;
+                }}
+                """
+            )
+            self.title_lbl.setStyleSheet(f"color: {t.text_primary};")
+            self.header_status_lbl.setStyleSheet(f"color: {t.text_secondary};")
+
+            small_icon_btn_css = f"""
+                QPushButton {{
+                    background: transparent;
+                    border: none;
+                    border-radius: 6px;
+                    padding: 0;
+                }}
+                QPushButton:hover {{
+                    background: {t.card_hover};
+                }}
             """
-        )
-        self.title_lbl.setStyleSheet(f"color: {t.text_primary};")
+            self.refresh_btn.setStyleSheet(small_icon_btn_css)
+            self.refresh_btn.setIcon(QIcon(draw_vector_pixmap("refresh", 13, t.q_text_secondary)))
+            self.hide_btn.setStyleSheet(small_icon_btn_css)
+            self.hide_btn.setIcon(QIcon(draw_vector_pixmap("close", 11, t.q_text_secondary)))
+
+            self.rtl_tile.setStyleSheet(
+                f"""
+                QFrame#actionTile {{
+                    background: {t.card_bg};
+                    border: 1px solid {t.card_border};
+                    border-radius: 10px;
+                }}
+                QFrame#actionTile:hover {{ background: {t.card_hover}; }}
+                """
+            )
+            self.rtl_title_lbl.setStyleSheet(
+                f"color: {t.text_primary}; font-size: 12px; font-weight: 600;"
+            )
+
+            footer_btn_css = f"""
+                QPushButton {{
+                    background: transparent;
+                    color: {t.text_secondary};
+                    border: none;
+                    border-radius: 6px;
+                    padding: 4px 7px;
+                    font-size: 11.5px;
+                    font-weight: 500;
+                }}
+                QPushButton:hover {{
+                    background: {t.card_hover};
+                    color: {t.text_primary};
+                }}
+            """
+            self.settings_btn.setStyleSheet(footer_btn_css)
+            self.settings_btn.setIcon(QIcon(draw_vector_pixmap("sliders", 13, t.q_text_secondary)))
+            self.quit_btn.setStyleSheet(footer_btn_css)
+            self.quit_btn.setIcon(QIcon(draw_vector_pixmap("power", 13, t.q_text_secondary)))
+            self.credit_lbl.setStyleSheet(f"color: {t.text_tertiary}; font-size: 9.5px;")
 
         active_cnt = self.store.active_app_count
         self.header_dot.setStyleSheet(
             f"background: {t.green if active_cnt > 0 else t.text_tertiary}; border: none; border-radius: 3px;"
         )
         self.header_status_lbl.setText(f"{active_cnt} فعال" if active_cnt > 0 else "آماده")
-        self.header_status_lbl.setStyleSheet(f"color: {t.text_secondary};")
-
-        small_icon_btn_css = f"""
-            QPushButton {{
-                background: transparent;
-                border: none;
-                border-radius: 6px;
-                padding: 0;
-            }}
-            QPushButton:hover {{
-                background: {t.card_hover};
-            }}
-        """
-        self.refresh_btn.setStyleSheet(small_icon_btn_css)
-        self.refresh_btn.setIcon(QIcon(draw_vector_pixmap("refresh", 13, t.q_text_secondary)))
-        self.hide_btn.setStyleSheet(small_icon_btn_css)
-        self.hide_btn.setIcon(QIcon(draw_vector_pixmap("close", 11, t.q_text_secondary)))
 
         for row in self._app_rows:
             row.refresh(t)
@@ -1721,51 +1939,17 @@ class PopoverWindow(QWidget):
             f"color: {t.text_tertiary if apply_disabled else t.text_secondary}; font-size: 10px;"
         )
 
-        # RTL toggle tile
-        self.rtl_tile.setStyleSheet(
-            f"""
-            QFrame#actionTile {{
-                background: {t.card_bg};
-                border: 1px solid {t.card_border};
-                border-radius: 10px;
-            }}
-            QFrame#actionTile:hover {{ background: {t.card_hover}; }}
-            """
-        )
+        # RTL toggle tile dynamic state
         self.rtl_icon_lbl.setStyleSheet(
             f"background: {t.green_bg if self.store.rtl else t.circle_btn_bg}; border: none; border-radius: 13px;"
         )
         self.rtl_icon_lbl.setPixmap(
             draw_vector_pixmap("rtl", 13, t.q_green if self.store.rtl else t.q_text_secondary)
         )
-        self.rtl_title_lbl.setStyleSheet(
-            f"color: {t.text_primary}; font-size: 12px; font-weight: 600;"
-        )
         self.rtl_sub_lbl.setText("فعال" if self.store.rtl else "خاموش")
         self.rtl_sub_lbl.setStyleSheet(
             f"color: {t.green if self.store.rtl else t.text_secondary}; font-size: 10px;"
         )
-
-        footer_btn_css = f"""
-            QPushButton {{
-                background: transparent;
-                color: {t.text_secondary};
-                border: none;
-                border-radius: 6px;
-                padding: 4px 7px;
-                font-size: 11.5px;
-                font-weight: 500;
-            }}
-            QPushButton:hover {{
-                background: {t.card_hover};
-                color: {t.text_primary};
-            }}
-        """
-        self.settings_btn.setStyleSheet(footer_btn_css)
-        self.settings_btn.setIcon(QIcon(draw_vector_pixmap("sliders", 13, t.q_text_secondary)))
-        self.quit_btn.setStyleSheet(footer_btn_css)
-        self.quit_btn.setIcon(QIcon(draw_vector_pixmap("power", 13, t.q_text_secondary)))
-        self.credit_lbl.setStyleSheet(f"color: {t.text_tertiary}; font-size: 9.5px;")
         self.adjustSize()
 
     def _refresh_update_banner(self) -> None:
@@ -1796,7 +1980,9 @@ class PopoverWindow(QWidget):
         self._settings_dialog.activateWindow()
 
     def show_near_tray_or_corner(self, tray: Optional[QSystemTrayIcon] = None) -> None:
-        self.store.refresh_apps()
+        self.store.refresh_apps(emit=False)
+        self._refresh(force=True)
+        self.store.trigger_tick(force_probe=True)
         self.adjustSize()
         screen = QApplication.primaryScreen()
         if screen is not None:
@@ -1941,6 +2127,7 @@ class AgentRTLTrayApp:
         self.popover.show_near_tray_or_corner(self.tray)
 
     def quit(self) -> None:
+        self.store.shutdown()
         self.tray.hide()
         self._server.close()
         QLocalServer.removeServer(_SOCKET_NAME)
