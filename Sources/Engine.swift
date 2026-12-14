@@ -925,26 +925,64 @@ private enum LoopbackHTTP {
         let req = "GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
         guard (try? sock.sendAll(Array(req.utf8), deadline: deadline)) != nil else { return nil }
 
+        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
         var raw = Data()
-        while true {
+
+        // 1. Read until HTTP response headers are complete.
+        var headerRange: Range<Data.Index>?
+        while headerRange == nil {
             guard let chunk = try? sock.recvChunk(maxBytes: 8192, deadline: deadline) else { return nil }
-            if chunk.isEmpty { break }
+            if chunk.isEmpty { return nil }
             raw.append(contentsOf: chunk)
-            if raw.count > 4 * 1024 * 1024 { return nil }
+            if raw.count > 65536 { return nil }
+            headerRange = raw.range(of: separator)
         }
 
-        let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
-        guard let range = raw.range(of: separator) else { return nil }
+        guard let range = headerRange else { return nil }
         let headerText = String(decoding: raw[..<range.lowerBound], as: UTF8.self)
         guard headerText.hasPrefix("HTTP/1.1 200") || headerText.hasPrefix("HTTP/1.0 200") else {
             return nil
         }
 
-        let body = Data(raw[range.upperBound...])
-        if headerText.lowercased().contains("transfer-encoding: chunked") {
-            return decodeChunked(body)
+        var contentLength: Int?
+        var isChunked = false
+        for line in headerText.split(separator: "\r\n").dropFirst() {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                contentLength = Int(value)
+            } else if lower.hasPrefix("transfer-encoding:") && lower.contains("chunked") {
+                isChunked = true
+            }
         }
-        return body
+
+        var body = Data(raw[range.upperBound...])
+
+        // 2. Read body according to Content-Length (Chromium DevTools keeps HTTP/1.1 connections alive!).
+        if let expected = contentLength {
+            guard expected >= 0 && expected <= 4 * 1024 * 1024 else { return nil }
+            while body.count < expected {
+                let remaining = expected - body.count
+                guard let chunk = try? sock.recvChunk(maxBytes: min(16384, remaining), deadline: deadline) else {
+                    return nil
+                }
+                if chunk.isEmpty { break }
+                body.append(contentsOf: chunk)
+            }
+            return body.count >= expected ? Data(body.prefix(expected)) : nil
+        }
+
+        // 3. Chunked transfer encoding or EOF-terminated fallback.
+        let chunkEndMarker = Data([0x30, 0x0D, 0x0A, 0x0D, 0x0A]) // 0\r\n\r\n
+        while true {
+            if isChunked && body.range(of: chunkEndMarker) != nil { break }
+            guard let chunk = try? sock.recvChunk(maxBytes: 8192, deadline: deadline) else { return nil }
+            if chunk.isEmpty { break }
+            body.append(contentsOf: chunk)
+            if body.count > 4 * 1024 * 1024 { return nil }
+        }
+
+        return isChunked ? decodeChunked(body) : body
     }
 
     private static func decodeChunked(_ data: Data) -> Data? {
