@@ -117,31 +117,58 @@ enum Engine {
         return image
     }
 
+    static func runningApplications(_ app: TargetApp) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter {
+            $0.bundleIdentifier == app.bundleID && !$0.isTerminated
+        }
+    }
+
     static func running(_ app: TargetApp) -> NSRunningApplication? {
-        NSWorkspace.shared.runningApplications.first { $0.bundleIdentifier == app.bundleID }
+        runningApplications(app).first
     }
 
     static func isRunning(_ app: TargetApp) -> Bool { running(app) != nil }
 
-    static func launch(_ app: TargetApp) {
-        guard let path = app.path else { return }
-        let config = NSWorkspace.OpenConfiguration()
-        config.arguments = ["--remote-debugging-port=\(app.port)"]
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: config)
+    @discardableResult
+    static func launch(_ app: TargetApp) async -> Bool {
+        guard let path = app.path else { return false }
+        let url = URL(fileURLWithPath: path)
+        for attempt in 0..<2 {
+            let config = NSWorkspace.OpenConfiguration()
+            config.arguments = ["--remote-debugging-port=\(app.port)"]
+            config.createsNewApplicationInstance = !isRunning(app)
+            config.activates = true
+            let ok = await withCheckedContinuation { continuation in
+                NSWorkspace.shared.openApplication(at: url, configuration: config) { runningApp, error in
+                    continuation.resume(returning: runningApp != nil && error == nil)
+                }
+            }
+            if ok { return true }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+        return false
     }
 
-    /// Gracefully quits the running app so it saves state, then relaunches it with the debug port.
+    /// Gracefully quits all running instances of the app so it saves state, waits for Electron locks
+    /// to release, then relaunches it with the debug port and waits until a page target responds.
     static func restart(_ app: TargetApp) async -> Bool {
         guard app.isInstalled else { return false }
-        if let instance = running(app) {
-            instance.terminate()
-            for _ in 0..<25 where isRunning(app) {
+        let instances = runningApplications(app)
+        if !instances.isEmpty {
+            for instance in instances {
+                instance.terminate()
+            }
+            for _ in 0..<40 where isRunning(app) {
                 try? await Task.sleep(nanoseconds: 200_000_000)
             }
             if isRunning(app) { return false }
+            // Allow LaunchServices & Electron SingletonLock cleanup before spawning a fresh instance.
+            try? await Task.sleep(nanoseconds: 700_000_000)
         }
-        launch(app)
-        for _ in 0..<25 {
+        guard await launch(app) else { return false }
+        for _ in 0..<60 {
             if !(await targets(port: app.port).isEmpty) { return true }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
@@ -186,7 +213,7 @@ enum Engine {
         try await withCheckedThrowingContinuation { continuation in
             ioQueue.async {
                 do {
-                    let count = try CDP.evaluate(wsURL: ws, expression: source, timeoutMs: 3000)
+                    let count = try CDP.evaluate(wsURL: ws, expression: source, timeoutMs: 6000)
                     continuation.resume(returning: count)
                 } catch {
                     continuation.resume(throwing: error)
@@ -195,14 +222,15 @@ enum Engine {
         }
     }
 
-    /// Ultra-lightweight (~70 byte) health probe for an already-injected target.
-    /// Returns >= 0 (block count) if still active with matching hash, -1 if page reloaded or hash changed.
+    /// Ultra-lightweight health probe for an already-injected target.
+    /// Returns >= 0 (block count) if still active with matching hash and stylesheet, -1 if reloaded or missing.
     static func probe(ws: String, hash: String) async throws -> Int {
-        let expr = "(function(){var a=window.__agentRtl;return a&&a.h===\(jsonString(hash))?a.count():-1;})()"
+        let expr =
+            "(function(){var a=window.__agentRtl;if(!a||a.h!==\(jsonString(hash))||!document.getElementById('agent-rtl'))return -1;var c=a.count();return c>0?c:(typeof a.scan==='function'?a.scan():0);})()"
         return try await withCheckedThrowingContinuation { continuation in
             ioQueue.async {
                 do {
-                    let count = try CDP.evaluate(wsURL: ws, expression: expr, timeoutMs: 2000)
+                    let count = try CDP.evaluate(wsURL: ws, expression: expr, timeoutMs: 2500)
                     continuation.resume(returning: count)
                 } catch {
                     continuation.resume(throwing: error)
@@ -654,7 +682,7 @@ enum Engine {
         flushTimer = 0;
         if (pendingAdded.size > 0) {
           pendingAdded.forEach(function (el) {
-            if (el.isConnected) markRoot(el, false);
+            if (el.isConnected) markRoot(el, true);
           });
           pendingAdded.clear();
         }
@@ -741,6 +769,11 @@ enum Engine {
         return total;
       }
 
+      function scan() {
+        markRoot(document, true);
+        return countMarked();
+      }
+
       function update(newOptions) {
         var nextHash = newOptions.hash || '';
         var nextRtl = !!newOptions.rtl;
@@ -754,17 +787,15 @@ enum Engine {
           } catch (e) {}
         }
 
-        if (nextRtl !== currentRtl) {
-          currentRtl = nextRtl;
-          markRoot(document, false);
-        }
-        return countMarked();
+        currentRtl = nextRtl;
+        return scan();
       }
 
       window.__agentRtl = {
         h: currentHash,
         update: update,
-        count: countMarked
+        count: countMarked,
+        scan: scan
       };
 
       markRoot(document, true);
@@ -1051,6 +1082,9 @@ private enum CDP {
                 throw SocketError.protocolError(error["message"] as? String ?? "DevTools error")
             }
             let result = obj["result"] as? [String: Any]
+            if let exc = result?["exceptionDetails"] as? [String: Any] {
+                throw SocketError.protocolError(exc["text"] as? String ?? "JavaScript exception")
+            }
             return (result?["result"] as? [String: Any])?["value"] as? Int ?? 0
         }
     }

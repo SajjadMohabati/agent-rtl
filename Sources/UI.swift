@@ -106,6 +106,8 @@ final class Store: ObservableObject {
     private var isTicking = false
     private var pendingTick = false
     private var pendingForceProbe = false
+    private var autoRestartAttempted: Set<String> = []
+    private var lastFailedRestart: Set<String> = []
 
     private static let probeInterval: TimeInterval = 15.0
     private static let healthyPollInterval: TimeInterval = 5.0
@@ -113,9 +115,13 @@ final class Store: ObservableObject {
 
     init() {
         refreshApps()
-        let saved = Set(defaults.stringArray(forKey: "enabled") ?? [])
         let validIDs = Set(apps.filter(\.isInstalled).map(\.id))
-        enabled = saved.intersection(validIDs)
+        if defaults.object(forKey: "enabled") == nil {
+            enabled = validIDs
+        } else {
+            let saved = Set(defaults.stringArray(forKey: "enabled") ?? [])
+            enabled = saved.intersection(validIDs)
+        }
         rtl = defaults.object(forKey: "rtl") as? Bool ?? true
 
         if let data = defaults.data(forKey: "appSettings"),
@@ -186,6 +192,8 @@ final class Store: ObservableObject {
 
     private func handleAppTerminated(_ kind: AppKind) {
         clearTargetState(forAppID: kind.rawValue)
+        autoRestartAttempted.remove(kind.rawValue)
+        lastFailedRestart.remove(kind.rawValue)
         if enabled.contains(kind.rawValue) {
             setStatus("بسته", for: kind.rawValue)
         }
@@ -313,6 +321,34 @@ final class Store: ObservableObject {
 
     func start() {
         triggerTick(forceProbe: false)
+        autoAttachIfNeeded()
+    }
+
+    /// If an enabled app is already running when Agent RTL launches without a debug port,
+    /// automatically restart it once with `--remote-debugging-port` so RTL applies right away.
+    private func autoAttachIfNeeded() {
+        let candidates = activeEnabledApps.filter { Engine.isRunning($0) }
+        guard !candidates.isEmpty else { return }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            for app in candidates {
+                guard !self.isBusy(app), !self.autoRestartAttempted.contains(app.id) else { continue }
+                guard self.enabled.contains(app.id), Engine.isRunning(app) else { continue }
+
+                var targets = await Engine.targets(port: app.port)
+                if targets.isEmpty {
+                    // Brief retry in case the app is mid-launch and still binding its DevTools port.
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    guard self.enabled.contains(app.id), Engine.isRunning(app) else { continue }
+                    targets = await Engine.targets(port: app.port)
+                }
+
+                guard targets.isEmpty else { continue }
+                self.autoRestartAttempted.insert(app.id)
+                self.apply(app)
+            }
+        }
     }
 
     private func updatePollingSchedule() {
@@ -407,9 +443,12 @@ final class Store: ObservableObject {
             }
 
             guard !targets.isEmpty else {
-                setStatus("نیاز به ری‌استارت", for: app.id)
+                if !lastFailedRestart.contains(app.id) {
+                    setStatus("نیاز به ری‌استارت", for: app.id)
+                }
                 continue
             }
+            lastFailedRestart.remove(app.id)
 
             let compiled = compiledSource(for: app)
             var marked = 0
@@ -428,8 +467,9 @@ final class Store: ObservableObject {
                     }
                 } else {
                     let lastProbe = lastProbeByTarget[target.ws] ?? .distantPast
-                    if forceProbe || now.timeIntervalSince(lastProbe) >= Self.probeInterval {
-                        // Tiny ~70-byte health probe; re-injects only if page navigated/reloaded.
+                    let prevCount = countByTarget[target.ws] ?? 0
+                    if forceProbe || prevCount == 0 || now.timeIntervalSince(lastProbe) >= Self.probeInterval {
+                        // Tiny health probe; re-scans if count was 0 or re-injects if page navigated/reloaded.
                         if let probeResult = try? await Engine.probe(ws: target.ws, hash: compiled.hash) {
                             if probeResult < 0 {
                                 if let count = try? await Engine.inject(ws: target.ws, source: compiled.source) {
@@ -449,7 +489,7 @@ final class Store: ObservableObject {
                             countByTarget.removeValue(forKey: target.ws)
                         }
                     } else {
-                        marked += countByTarget[target.ws] ?? 0
+                        marked += prevCount
                     }
                 }
             }
@@ -467,7 +507,7 @@ final class Store: ObservableObject {
                 await applySingle(app)
             }
             busy = false
-            triggerTick(forceProbe: false)
+            triggerTick(forceProbe: true)
         }
     }
 
@@ -479,24 +519,33 @@ final class Store: ObservableObject {
         Task {
             await applySingle(app)
             busyAppIDs.remove(app.id)
-            triggerTick(forceProbe: false)
+            triggerTick(forceProbe: true)
         }
     }
 
     private func applySingle(_ app: TargetApp) async {
         clearTargetState(forAppID: app.id)
+        lastFailedRestart.remove(app.id)
         setStatus("در حال آماده‌سازی…", for: app.id)
         if Engine.isRunning(app) {
             if (await Engine.targets(port: app.port)).isEmpty {
                 setStatus("در حال ری‌استارت…", for: app.id)
                 let ok = await Engine.restart(app)
-                if !ok { setStatus("پورت دیباگ بالا نیامد", for: app.id) }
+                if !ok {
+                    lastFailedRestart.insert(app.id)
+                    setStatus("پورت دیباگ بالا نیامد", for: app.id)
+                }
             }
         } else {
             setStatus("در حال اجرا…", for: app.id)
-            Engine.launch(app)
-            for _ in 0..<15 {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+            let launched = await Engine.launch(app)
+            if !launched {
+                lastFailedRestart.insert(app.id)
+                setStatus("اجرای برنامه ناموفق بود", for: app.id)
+                return
+            }
+            for _ in 0..<50 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
                 if !(await Engine.targets(port: app.port).isEmpty) { break }
             }
         }
@@ -758,7 +807,10 @@ struct MenuBarView: View {
     private func appRow(_ app: TargetApp) -> some View {
         let isEnabled = app.isInstalled && store.enabled.contains(app.id)
         let appStatus = store.status[app.id]
-        let needsRestart = appStatus == "نیاز به ری‌استارت"
+        let needsRestart =
+            appStatus == "نیاز به ری‌استارت"
+            || appStatus == "پورت دیباگ بالا نیامد"
+            || appStatus == "اجرای برنامه ناموفق بود"
         let isActive = appStatus?.hasPrefix("فعال") == true
 
         return HStack(spacing: 10) {
