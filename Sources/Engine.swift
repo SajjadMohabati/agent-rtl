@@ -169,7 +169,8 @@ enum Engine {
         }
         guard await launch(app) else { return false }
         for _ in 0..<60 {
-            if !(await targets(port: app.port).isEmpty) { return true }
+            if !(await targets(port: app.port, app: app.kind).isEmpty) { return true }
+            if await browserWebSocketURL(port: app.port) != nil { return true }
             try? await Task.sleep(nanoseconds: 300_000_000)
         }
         return false
@@ -181,29 +182,85 @@ enum Engine {
         let ws: String
     }
 
-    static func targets(port: Int) async -> [Target] {
+    static func isAllowedTarget(app: AppKind, type: String, url: String, title: String) -> Bool {
+        guard type == "page" || type == "webview" || type == "iframe" else { return false }
+        let lowerURL = url.lowercased()
+        let lowerTitle = title.lowercased()
+        if lowerURL.isEmpty
+            || lowerURL == "about:blank"
+            || lowerURL.hasPrefix("devtools://")
+            || lowerURL.hasPrefix("data:")
+            || lowerURL.hasPrefix("chrome://")
+            || lowerURL.hasPrefix("chrome-extension://")
+        {
+            return false
+        }
+        switch app {
+        case .antigravity:
+            if lowerURL.hasPrefix("vscode-file://")
+                || lowerURL.hasPrefix("vscode-webview://")
+                || lowerURL.hasPrefix("plugin://")
+                || lowerURL.hasPrefix("https://127.0.0.1:")
+            {
+                return true
+            }
+            // Also match any page whose title contains "Antigravity" (excluding user browser tabs).
+            if lowerTitle.contains("antigravity") {
+                return true
+            }
+            return false
+        case .claude:
+            return true
+        }
+    }
+
+    static func browserWebSocketURL(port: Int) async -> String? {
         await withCheckedContinuation { continuation in
             ioQueue.async {
-                continuation.resume(returning: targetsSync(port: port))
+                guard let data = LoopbackHTTP.get(port: port, path: "/json/version", timeoutMs: 1200),
+                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                    let ws = obj["webSocketDebuggerUrl"] as? String,
+                    !ws.isEmpty
+                else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: ws)
             }
         }
     }
 
-    private static func targetsSync(port: Int) -> [Target] {
+    static func targets(port: Int, app: AppKind? = nil) async -> [Target] {
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                continuation.resume(returning: targetsSync(port: port, app: app))
+            }
+        }
+    }
+
+    private static func targetsSync(port: Int, app: AppKind? = nil) -> [Target] {
         guard let data = LoopbackHTTP.get(port: port, path: "/json/list", timeoutMs: 1500),
             let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
         else { return [] }
 
-        let allowedTypes: Set<String> = ["page", "webview", "iframe"]
         return list.compactMap { item in
             guard let type = item["type"] as? String,
-                allowedTypes.contains(type),
                 let ws = item["webSocketDebuggerUrl"] as? String,
                 !ws.isEmpty,
-                let pageURL = item["url"] as? String,
-                !pageURL.hasPrefix("devtools://"),
-                pageURL != "about:blank"
+                let pageURL = item["url"] as? String
             else { return nil }
+            let title = item["title"] as? String ?? ""
+            if let app {
+                guard isAllowedTarget(app: app, type: type, url: pageURL, title: title) else {
+                    return nil
+                }
+            } else {
+                let allowedTypes: Set<String> = ["page", "webview", "iframe"]
+                guard allowedTypes.contains(type),
+                    !pageURL.hasPrefix("devtools://"),
+                    pageURL != "about:blank"
+                else { return nil }
+            }
             return Target(ws: ws)
         }
     }
@@ -770,8 +827,55 @@ enum Engine {
       }
 
       function scan() {
+        ensureStyle(document);
         markRoot(document, true);
         return countMarked();
+      }
+
+      var navTimers = [];
+      function scheduleNavRescan() {
+        for (var i = 0; i < navTimers.length; i++) {
+          clearTimeout(navTimers[i]);
+        }
+        navTimers = [];
+        var delays = [60, 250, 800, 1800, 3500];
+        for (var d = 0; d < delays.length; d++) {
+          navTimers.push(setTimeout(function () {
+            try {
+              ensureStyle(document);
+              markRoot(document, true);
+            } catch (e) {}
+          }, delays[d]));
+        }
+      }
+
+      function installNavHooks() {
+        if (window.__agentRtlNavHooked) return;
+        window.__agentRtlNavHooked = true;
+        try {
+          if (window.history) {
+            var origPush = history.pushState;
+            if (typeof origPush === 'function') {
+              history.pushState = function () {
+                var ret = origPush.apply(this, arguments);
+                scheduleNavRescan();
+                return ret;
+              };
+            }
+            var origReplace = history.replaceState;
+            if (typeof origReplace === 'function') {
+              history.replaceState = function () {
+                var ret = origReplace.apply(this, arguments);
+                scheduleNavRescan();
+                return ret;
+              };
+            }
+          }
+          window.addEventListener('popstate', scheduleNavRescan, true);
+          window.addEventListener('hashchange', scheduleNavRescan, true);
+          window.addEventListener('DOMContentLoaded', scheduleNavRescan, true);
+          window.addEventListener('load', scheduleNavRescan, true);
+        } catch (e) {}
       }
 
       function update(newOptions) {
@@ -788,6 +892,7 @@ enum Engine {
         }
 
         currentRtl = nextRtl;
+        installNavHooks();
         return scan();
       }
 
@@ -798,8 +903,10 @@ enum Engine {
         scan: scan
       };
 
+      installNavHooks();
       markRoot(document, true);
       observeRoot(document);
+      scheduleNavRescan();
       return countMarked();
     })
     """#
@@ -880,6 +987,25 @@ private final class LoopbackSocket {
         if fd >= 0 {
             Darwin.close(fd)
             fd = -1
+        }
+    }
+
+    var rawFD: Int32 { fd }
+
+    /// Reads whatever bytes are currently available without blocking.
+    /// Returns nil on EAGAIN/EWOULDBLOCK, empty array on clean EOF.
+    func recvAvailable(maxBytes: Int = 65536) throws -> [UInt8]? {
+        var buffer = [UInt8](repeating: 0, count: maxBytes)
+        let n = Darwin.recv(fd, &buffer, maxBytes, 0)
+        if n > 0 {
+            if n < maxBytes { buffer.removeSubrange(n..<maxBytes) }
+            return buffer
+        } else if n == 0 {
+            return []
+        } else if errno == EAGAIN || errno == EWOULDBLOCK {
+            return nil
+        } else {
+            throw SocketError.closed
         }
     }
 
@@ -1089,7 +1215,7 @@ private enum CDP {
         }
     }
 
-    private static func handshake(
+    fileprivate static func handshake(
         sock: LoopbackSocket,
         host: String,
         port: Int,
@@ -1153,7 +1279,7 @@ private enum CDP {
         return out
     }
 
-    private static func sendFrame(
+    fileprivate static func sendFrame(
         sock: LoopbackSocket,
         opcode: UInt8,
         payload: Data,
@@ -1255,6 +1381,481 @@ private enum CDP {
                     return String(decoding: fragments, as: UTF8.self)
                 }
                 return ""
+            }
+        }
+    }
+}
+
+// MARK: - Persistent Event-Driven Browser CDP Session
+
+/// Maintains a single zero-CPU-idle WebSocket connection to an app's browser CDP endpoint.
+/// Uses `Target.setAutoAttach` + `Page.addScriptToEvaluateOnNewDocument` so every existing
+/// and newly opened chat window/webview receives RTL before first paint, with zero polling.
+final class CDPBrowserSession {
+    struct TargetState {
+        var targetId: String
+        var sessionId: String
+        var type: String
+        var url: String
+        var title: String
+        var injectedHash: String?
+        var scriptIdentifier: String?
+        var blockCount: Int = 0
+    }
+
+    private enum Command {
+        case update(hash: String, source: String)
+        case stop
+    }
+
+    private enum PendingKind {
+        case addScript(sessionId: String, hash: String)
+        case evaluate(sessionId: String, hash: String)
+    }
+
+    let app: AppKind
+    let port: Int
+    let wsURL: String
+
+    private let lock = NSLock()
+    private var commands: [Command] = []
+    private var isStopped = false
+    private var wakeReadFD: Int32 = -1
+    private var wakeWriteFD: Int32 = -1
+
+    private var currentHash: String
+    private var currentSource: String
+
+    private let onStatus: (_ totalBlocks: Int, _ activeTargets: Int) -> Void
+    private let onDisconnect: () -> Void
+
+    init(
+        app: AppKind,
+        port: Int,
+        wsURL: String,
+        hash: String,
+        source: String,
+        onStatus: @escaping (_ totalBlocks: Int, _ activeTargets: Int) -> Void,
+        onDisconnect: @escaping () -> Void
+    ) {
+        self.app = app
+        self.port = port
+        self.wsURL = wsURL
+        self.currentHash = hash
+        self.currentSource = source
+        self.onStatus = onStatus
+        self.onDisconnect = onDisconnect
+
+        var fds: [Int32] = [0, 0]
+        if Darwin.pipe(&fds) == 0 {
+            wakeReadFD = fds[0]
+            wakeWriteFD = fds[1]
+            let rFlags = Darwin.fcntl(wakeReadFD, F_GETFL, 0)
+            _ = Darwin.fcntl(wakeReadFD, F_SETFL, rFlags | O_NONBLOCK)
+            let wFlags = Darwin.fcntl(wakeWriteFD, F_GETFL, 0)
+            _ = Darwin.fcntl(wakeWriteFD, F_SETFL, wFlags | O_NONBLOCK)
+        }
+    }
+
+    deinit {
+        closePipe()
+    }
+
+    private func closePipe() {
+        if wakeReadFD >= 0 {
+            Darwin.close(wakeReadFD)
+            wakeReadFD = -1
+        }
+        if wakeWriteFD >= 0 {
+            Darwin.close(wakeWriteFD)
+            wakeWriteFD = -1
+        }
+    }
+
+    private func wake() {
+        guard wakeWriteFD >= 0 else { return }
+        var byte: UInt8 = 1
+        _ = Darwin.write(wakeWriteFD, &byte, 1)
+    }
+
+    private func drainWakePipe() {
+        guard wakeReadFD >= 0 else { return }
+        var buf = [UInt8](repeating: 0, count: 64)
+        while Darwin.read(wakeReadFD, &buf, buf.count) > 0 {}
+    }
+
+    func start() {
+        let thread = Thread { [weak self] in
+            self?.runLoop()
+        }
+        thread.name = "dev.agentrtl.cdp.\(app.rawValue)"
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+
+    func update(hash: String, source: String) {
+        lock.lock()
+        guard !isStopped else {
+            lock.unlock()
+            return
+        }
+        commands.append(.update(hash: hash, source: source))
+        lock.unlock()
+        wake()
+    }
+
+    func stop() {
+        lock.lock()
+        if isStopped {
+            lock.unlock()
+            return
+        }
+        isStopped = true
+        commands.append(.stop)
+        lock.unlock()
+        wake()
+    }
+
+    private func runLoop() {
+        defer {
+            onDisconnect()
+        }
+
+        guard let url = URL(string: wsURL), let urlPort = url.port else { return }
+        let host = url.host ?? "127.0.0.1"
+        var path = url.path.isEmpty ? "/" : url.path
+        if let query = url.query, !query.isEmpty {
+            path += "?\(query)"
+        }
+
+        guard let sock = try? LoopbackSocket(port: urlPort, timeoutMs: 3000) else { return }
+        defer { sock.close() }
+
+        var buf = Data()
+        let connectDeadline = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        do {
+            try CDP.handshake(sock: sock, host: host, port: urlPort, path: path, buf: &buf, deadline: connectDeadline)
+        } catch {
+            return
+        }
+
+        var nextID = 1
+        var targetsBySession: [String: TargetState] = [:]
+        var sessionByTargetId: [String: String] = [:]
+        var pending: [Int: PendingKind] = [:]
+        var fragments = Data()
+        var messageOpcode: UInt8 = 0
+
+        func sendCDP(method: String, params: [String: Any] = [:], sessionId: String? = nil) throws -> Int {
+            let reqID = nextID
+            nextID += 1
+            var body: [String: Any] = [
+                "id": reqID,
+                "method": method,
+                "params": params,
+            ]
+            if let sessionId {
+                body["sessionId"] = sessionId
+            }
+            let payload = try JSONSerialization.data(withJSONObject: body)
+            let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            try CDP.sendFrame(sock: sock, opcode: 0x1, payload: payload, deadline: deadline)
+            return reqID
+        }
+
+        func reportStatus() {
+            var totalBlocks = 0
+            var activeTargets = 0
+            for state in targetsBySession.values where state.injectedHash != nil {
+                activeTargets += 1
+                totalBlocks += max(state.blockCount, 0)
+            }
+            onStatus(totalBlocks, activeTargets)
+        }
+
+        func applyToSession(_ sessionId: String, force: Bool) throws {
+            guard var state = targetsBySession[sessionId] else { return }
+            guard Engine.isAllowedTarget(app: app, type: state.type, url: state.url, title: state.title) else {
+                return
+            }
+            if !force && state.injectedHash == currentHash {
+                return
+            }
+
+            if state.injectedHash == nil {
+                _ = try sendCDP(method: "Page.enable", sessionId: sessionId)
+            }
+            if let oldScriptId = state.scriptIdentifier {
+                _ = try? sendCDP(
+                    method: "Page.removeScriptToEvaluateOnNewDocument",
+                    params: ["identifier": oldScriptId],
+                    sessionId: sessionId
+                )
+                state.scriptIdentifier = nil
+                targetsBySession[sessionId] = state
+            }
+
+            let addID = try sendCDP(
+                method: "Page.addScriptToEvaluateOnNewDocument",
+                params: ["source": currentSource],
+                sessionId: sessionId
+            )
+            pending[addID] = .addScript(sessionId: sessionId, hash: currentHash)
+
+            let evalID = try sendCDP(
+                method: "Runtime.evaluate",
+                params: ["expression": currentSource, "returnByValue": true],
+                sessionId: sessionId
+            )
+            pending[evalID] = .evaluate(sessionId: sessionId, hash: currentHash)
+
+            state.injectedHash = currentHash
+            targetsBySession[sessionId] = state
+        }
+
+        func handleMessage(_ text: String) throws {
+            guard let obj = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+                return
+            }
+
+            if let id = obj["id"] as? Int, let kind = pending.removeValue(forKey: id) {
+                if obj["error"] != nil { return }
+                let result = obj["result"] as? [String: Any]
+                switch kind {
+                case .addScript(let sessionId, let hash):
+                    if hash == currentHash, let ident = result?["identifier"] as? String,
+                        var state = targetsBySession[sessionId]
+                    {
+                        state.scriptIdentifier = ident
+                        targetsBySession[sessionId] = state
+                    }
+                case .evaluate(let sessionId, let hash):
+                    if let exc = result?["exceptionDetails"] as? [String: Any], exc.count > 0 {
+                        // Retry on next targetInfoChanged / update if the page wasn't ready.
+                        if var state = targetsBySession[sessionId], state.injectedHash == hash {
+                            state.injectedHash = nil
+                            targetsBySession[sessionId] = state
+                        }
+                        return
+                    }
+                    let count = (result?["result"] as? [String: Any])?["value"] as? Int ?? 0
+                    if var state = targetsBySession[sessionId] {
+                        state.blockCount = count
+                        targetsBySession[sessionId] = state
+                        reportStatus()
+                    }
+                }
+                return
+            }
+
+            guard let method = obj["method"] as? String,
+                let params = obj["params"] as? [String: Any]
+            else { return }
+
+            switch method {
+            case "Target.attachedToTarget":
+                guard let sessionId = params["sessionId"] as? String,
+                    let info = params["targetInfo"] as? [String: Any],
+                    let targetId = info["targetId"] as? String
+                else { return }
+                let type = info["type"] as? String ?? ""
+                let url = info["url"] as? String ?? ""
+                let title = info["title"] as? String ?? ""
+                targetsBySession[sessionId] = TargetState(
+                    targetId: targetId,
+                    sessionId: sessionId,
+                    type: type,
+                    url: url,
+                    title: title
+                )
+                sessionByTargetId[targetId] = sessionId
+                try applyToSession(sessionId, force: false)
+
+            case "Target.targetInfoChanged":
+                guard let info = params["targetInfo"] as? [String: Any],
+                    let targetId = info["targetId"] as? String,
+                    let sessionId = sessionByTargetId[targetId],
+                    var state = targetsBySession[sessionId]
+                else { return }
+                state.type = info["type"] as? String ?? state.type
+                state.url = info["url"] as? String ?? state.url
+                state.title = info["title"] as? String ?? state.title
+                targetsBySession[sessionId] = state
+                try applyToSession(sessionId, force: false)
+
+            case "Target.detachedFromTarget":
+                if let sessionId = params["sessionId"] as? String,
+                    let removed = targetsBySession.removeValue(forKey: sessionId)
+                {
+                    if sessionByTargetId[removed.targetId] == sessionId {
+                        sessionByTargetId.removeValue(forKey: removed.targetId)
+                    }
+                    reportStatus()
+                }
+
+            case "Page.loadEventFired":
+                if let sessionId = obj["sessionId"] as? String, targetsBySession[sessionId] != nil {
+                    try applyToSession(sessionId, force: true)
+                }
+
+            case "Page.frameNavigated":
+                if let sessionId = obj["sessionId"] as? String,
+                    targetsBySession[sessionId] != nil,
+                    let frame = params["frame"] as? [String: Any],
+                    frame["parentId"] == nil
+                {
+                    if let newURL = frame["url"] as? String, var state = targetsBySession[sessionId] {
+                        state.url = newURL
+                        targetsBySession[sessionId] = state
+                    }
+                    try applyToSession(sessionId, force: true)
+                }
+
+            default:
+                break
+            }
+        }
+
+        func drainFrames() throws -> Bool {
+            while buf.count >= 2 {
+                let start = buf.startIndex
+                let b1 = buf[start]
+                let b2 = buf[start + 1]
+                let fin = (b1 & 0x80) != 0
+                let opcode = b1 & 0x0F
+                let masked = (b2 & 0x80) != 0
+                var length = UInt64(b2 & 0x7F)
+                var headerLen = 2
+
+                if length == 126 {
+                    if buf.count < 4 { return true }
+                    length = UInt64(buf[start + 2]) << 8 | UInt64(buf[start + 3])
+                    headerLen = 4
+                } else if length == 127 {
+                    if buf.count < 10 { return true }
+                    var v: UInt64 = 0
+                    for i in 0..<8 { v = (v << 8) | UInt64(buf[start + 2 + i]) }
+                    length = v
+                    headerLen = 10
+                }
+
+                let maskLen = masked ? 4 : 0
+                let totalLen = headerLen + maskLen + Int(length)
+                if buf.count < totalLen { return true }
+
+                var payload = length > 0
+                    ? Data(buf[(start + headerLen + maskLen)..<(start + totalLen)])
+                    : Data()
+                if masked && !payload.isEmpty {
+                    let maskKey = Data(buf[(start + headerLen)..<(start + headerLen + 4)])
+                    var bytes = [UInt8](payload)
+                    for i in 0..<bytes.count {
+                        bytes[i] ^= maskKey[i & 3]
+                    }
+                    payload = Data(bytes)
+                }
+                buf.removeFirst(totalLen)
+
+                if opcode == 0x8 { return false } // Close frame
+                if opcode == 0x9 {
+                    let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                    try CDP.sendFrame(sock: sock, opcode: 0xA, payload: payload, deadline: deadline)
+                    continue
+                }
+                if opcode == 0xA { continue } // Pong
+
+                if opcode != 0x0 { messageOpcode = opcode }
+                fragments.append(payload)
+
+                if fin {
+                    let full = fragments
+                    fragments = Data()
+                    if messageOpcode == 0x1 {
+                        let text = String(decoding: full, as: UTF8.self)
+                        try handleMessage(text)
+                    }
+                }
+            }
+            return true
+        }
+
+        // Enable target discovery (required for Target.targetInfoChanged when URL/title updates)
+        // AND auto-attach so we receive events for all existing and future targets immediately.
+        do {
+            _ = try sendCDP(
+                method: "Target.setDiscoverTargets",
+                params: ["discover": true]
+            )
+            _ = try sendCDP(
+                method: "Target.setAutoAttach",
+                params: [
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true,
+                ]
+            )
+        } catch {
+            return
+        }
+
+        // Main event loop: sleeps in kernel poll() with 0% CPU until socket data or command arrives.
+        while true {
+            lock.lock()
+            let pendingCommands = commands
+            commands.removeAll(keepingCapacity: true)
+            lock.unlock()
+
+            for cmd in pendingCommands {
+                switch cmd {
+                case .stop:
+                    let deadline = DispatchTime.now().uptimeNanoseconds + 500_000_000
+                    _ = try? CDP.sendFrame(sock: sock, opcode: 0x8, payload: Data(), deadline: deadline)
+                    return
+                case .update(let hash, let source):
+                    currentHash = hash
+                    currentSource = source
+                    do {
+                        for sessionId in Array(targetsBySession.keys) {
+                            try applyToSession(sessionId, force: true)
+                        }
+                    } catch {
+                        return
+                    }
+                }
+            }
+
+            var pfds: [pollfd] = [pollfd(fd: sock.rawFD, events: Int16(POLLIN), revents: 0)]
+            if wakeReadFD >= 0 {
+                pfds.append(pollfd(fd: wakeReadFD, events: Int16(POLLIN), revents: 0))
+            }
+
+            let pr = Darwin.poll(&pfds, nfds_t(pfds.count), 5000)
+            if pr < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+
+            if pfds.count > 1 && (pfds[1].revents & Int16(POLLIN)) != 0 {
+                drainWakePipe()
+            }
+
+            if (pfds[0].revents & Int16(POLLIN)) != 0 {
+                while true {
+                    do {
+                        guard let chunk = try sock.recvAvailable() else { break }
+                        if chunk.isEmpty { return }
+                        buf.append(contentsOf: chunk)
+                    } catch {
+                        return
+                    }
+                }
+                do {
+                    if !(try drainFrames()) { return }
+                } catch {
+                    return
+                }
+            } else if (pfds[0].revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                return
             }
         }
     }

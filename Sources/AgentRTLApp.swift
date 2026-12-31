@@ -24,7 +24,7 @@ struct AgentRTLApp: App {
             let appKind = AppKind.allCases.first { $0.port == port } ?? .antigravity
             let source = Engine.source(for: appKind, font: "Vazirmatn", size: 15, rtl: true)
             Task {
-                let targets = await Engine.targets(port: port)
+                let targets = await Engine.targets(port: port, app: appKind)
                 guard !targets.isEmpty else {
                     print("FAIL no page target on port \(port)")
                     exit(1)

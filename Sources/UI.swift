@@ -92,7 +92,9 @@ final class Store: ObservableObject {
     private var sources: [AppKind: (hash: String, source: String)] = [:]
     private var icons: [String: NSImage] = [:]
 
-    // Per-target injection state: avoids re-sending ~150KB font+script when already active.
+    // Persistent event-driven browser CDP sessions (zero polling once connected).
+    private var sessions: [String: CDPBrowserSession] = [:]
+    private var sessionConnecting: Set<String> = []
     private var appliedHashByTarget: [String: String] = [:]
     private var countByTarget: [String: Int] = [:]
     private var lastProbeByTarget: [String: Date] = [:]
@@ -147,6 +149,9 @@ final class Store: ObservableObject {
     deinit {
         timer?.invalidate()
         settingsDebounceTask?.cancel()
+        for session in sessions.values {
+            session.stop()
+        }
         let nc = NSWorkspace.shared.notificationCenter
         for obs in workspaceObservers {
             nc.removeObserver(obs)
@@ -168,7 +173,11 @@ final class Store: ObservableObject {
                 watchedBundleIDs.contains(bid)
             else { return }
             Task { @MainActor [weak self] in
-                self?.triggerTick(forceProbe: false)
+                guard let self else { return }
+                self.triggerTick(forceProbe: false)
+                if let app = self.activeEnabledApps.first(where: { $0.bundleID == bid }) {
+                    self.autoAttachIfNeeded(for: [app], initialDelayNs: 1_500_000_000)
+                }
             }
         }
 
@@ -190,7 +199,15 @@ final class Store: ObservableObject {
         workspaceObservers = [launchObs, termObs]
     }
 
+    private func stopSession(forAppID appID: String) {
+        sessionConnecting.remove(appID)
+        if let session = sessions.removeValue(forKey: appID) {
+            session.stop()
+        }
+    }
+
     private func handleAppTerminated(_ kind: AppKind) {
+        stopSession(forAppID: kind.rawValue)
         clearTargetState(forAppID: kind.rawValue)
         autoRestartAttempted.remove(kind.rawValue)
         lastFailedRestart.remove(kind.rawValue)
@@ -226,6 +243,14 @@ final class Store: ObservableObject {
             }
         )
         Engine.pruneFontCache(keeping: activeFonts)
+
+        // Push updated script/CSS immediately to all live persistent CDP sessions.
+        for app in activeEnabledApps {
+            if let session = sessions[app.id] {
+                let compiled = compiledSource(for: app)
+                session.update(hash: compiled.hash, source: compiled.source)
+            }
+        }
     }
 
     private func compiledSource(for app: TargetApp) -> (hash: String, source: String) {
@@ -321,30 +346,38 @@ final class Store: ObservableObject {
 
     func start() {
         triggerTick(forceProbe: false)
-        autoAttachIfNeeded()
+        autoAttachIfNeeded(for: activeEnabledApps.filter { Engine.isRunning($0) }, initialDelayNs: 0)
     }
 
-    /// If an enabled app is already running when Agent RTL launches without a debug port,
-    /// automatically restart it once with `--remote-debugging-port` so RTL applies right away.
-    private func autoAttachIfNeeded() {
-        let candidates = activeEnabledApps.filter { Engine.isRunning($0) }
+    /// If an enabled app is running without a debug port (either at Agent RTL startup or launched
+    /// later from Dock/Spotlight), automatically restart it once with `--remote-debugging-port`.
+    private func autoAttachIfNeeded(for candidates: [TargetApp], initialDelayNs: UInt64) {
         guard !candidates.isEmpty else { return }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
+            if initialDelayNs > 0 {
+                try? await Task.sleep(nanoseconds: initialDelayNs)
+            }
             for app in candidates {
-                guard !self.isBusy(app), !self.autoRestartAttempted.contains(app.id) else { continue }
+                guard !self.isBusy(app),
+                    !self.autoRestartAttempted.contains(app.id),
+                    self.sessions[app.id] == nil
+                else { continue }
                 guard self.enabled.contains(app.id), Engine.isRunning(app) else { continue }
 
-                var targets = await Engine.targets(port: app.port)
-                if targets.isEmpty {
+                var wsURL = await Engine.browserWebSocketURL(port: app.port)
+                if wsURL == nil {
                     // Brief retry in case the app is mid-launch and still binding its DevTools port.
-                    try? await Task.sleep(nanoseconds: 600_000_000)
+                    try? await Task.sleep(nanoseconds: 700_000_000)
                     guard self.enabled.contains(app.id), Engine.isRunning(app) else { continue }
-                    targets = await Engine.targets(port: app.port)
+                    wsURL = await Engine.browserWebSocketURL(port: app.port)
                 }
 
-                guard targets.isEmpty else { continue }
+                guard wsURL == nil else {
+                    self.triggerTick(forceProbe: false)
+                    continue
+                }
                 self.autoRestartAttempted.insert(app.id)
                 self.apply(app)
             }
@@ -353,20 +386,19 @@ final class Store: ObservableObject {
 
     private func updatePollingSchedule() {
         let enabledApps = activeEnabledApps
-        let anyRunning = enabledApps.contains { Engine.isRunning($0) }
+        let needsPolling = enabledApps.contains { app in
+            Engine.isRunning(app) && sessions[app.id] == nil
+        }
 
-        // Zero wakeups when no enabled app is running; NSWorkspace launch notification wakes us instantly.
-        guard anyRunning else {
+        // Zero timer wakeups when no enabled app needs connecting; persistent CDP sessions are event-driven.
+        guard needsPolling else {
             timer?.invalidate()
             timer = nil
             timerInterval = 0
             return
         }
 
-        let allHealthy = enabledApps.allSatisfy { app in
-            !Engine.isRunning(app) || (status[app.id]?.hasPrefix("فعال") == true)
-        }
-        let desired = allHealthy ? Self.healthyPollInterval : Self.waitingPollInterval
+        let desired = Self.waitingPollInterval
         if timer != nil && timerInterval == desired { return }
 
         timer?.invalidate()
@@ -385,8 +417,12 @@ final class Store: ObservableObject {
         if on {
             enabled.insert(app.id)
             triggerTick(forceProbe: false)
+            if Engine.isRunning(app) {
+                autoAttachIfNeeded(for: [app], initialDelayNs: 0)
+            }
         } else {
             enabled.remove(app.id)
+            stopSession(forAppID: app.id)
             clearTargetState(forAppID: app.id)
             sources.removeValue(forKey: app.kind)
             setStatus(nil, for: app.id)
@@ -420,81 +456,79 @@ final class Store: ObservableObject {
         }
     }
 
-    private func performTick(forceProbe: Bool) async {
-        let now = Date()
+    private func connectSession(for app: TargetApp, wsURL: String) {
+        guard sessions[app.id] == nil, !sessionConnecting.contains(app.id) else { return }
+        sessionConnecting.insert(app.id)
+        let compiled = compiledSource(for: app)
+        let appID = app.id
 
+        let session = CDPBrowserSession(
+            app: app.kind,
+            port: app.port,
+            wsURL: wsURL,
+            hash: compiled.hash,
+            source: compiled.source,
+            onStatus: { [weak self] totalBlocks, activeTargets in
+                Task { @MainActor [weak self] in
+                    guard let self, self.enabled.contains(appID) else { return }
+                    if activeTargets == 0 {
+                        self.setStatus("در انتظار صفحه…", for: appID)
+                    } else {
+                        self.setStatus(
+                            totalBlocks > 0 ? "فعال · \(totalBlocks) بلوک" : "فعال · در انتظار محتوا",
+                            for: appID
+                        )
+                    }
+                }
+            },
+            onDisconnect: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.sessionConnecting.remove(appID)
+                    self.sessions.removeValue(forKey: appID)
+                    if self.enabled.contains(appID) {
+                        self.triggerTick(forceProbe: false)
+                    } else {
+                        self.updatePollingSchedule()
+                    }
+                }
+            }
+        )
+
+        sessions[appID] = session
+        sessionConnecting.remove(appID)
+        lastFailedRestart.remove(appID)
+        setStatus("متصل · در انتظار محتوا", for: appID)
+        session.start()
+        updatePollingSchedule()
+    }
+
+    private func performTick(forceProbe: Bool) async {
         for app in activeEnabledApps {
             guard !busyAppIDs.contains(app.id) else { continue }
             guard Engine.isRunning(app) else {
+                stopSession(forAppID: app.id)
                 clearTargetState(forAppID: app.id)
                 setStatus("بسته", for: app.id)
                 continue
             }
 
-            let targets = await Engine.targets(port: app.port)
-            let liveWS = Set(targets.map(\.ws))
-
-            // Prune targets that were closed in this app
-            for (ws, ownerID) in appIDByTarget where ownerID == app.id && !liveWS.contains(ws) {
-                appliedHashByTarget.removeValue(forKey: ws)
-                countByTarget.removeValue(forKey: ws)
-                lastProbeByTarget.removeValue(forKey: ws)
-                appIDByTarget.removeValue(forKey: ws)
-            }
-
-            guard !targets.isEmpty else {
-                if !lastFailedRestart.contains(app.id) {
-                    setStatus("نیاز به ری‌استارت", for: app.id)
+            if let existing = sessions[app.id] {
+                if forceProbe {
+                    let compiled = compiledSource(for: app)
+                    existing.update(hash: compiled.hash, source: compiled.source)
                 }
                 continue
             }
-            lastFailedRestart.remove(app.id)
 
-            let compiled = compiledSource(for: app)
-            var marked = 0
-
-            for target in targets {
-                appIDByTarget[target.ws] = app.id
-                let appliedHash = appliedHashByTarget[target.ws]
-
-                if appliedHash != compiled.hash {
-                    // First injection for this target or settings changed -> send full source once.
-                    if let count = try? await Engine.inject(ws: target.ws, source: compiled.source) {
-                        appliedHashByTarget[target.ws] = compiled.hash
-                        countByTarget[target.ws] = count
-                        lastProbeByTarget[target.ws] = now
-                        marked += count
-                    }
-                } else {
-                    let lastProbe = lastProbeByTarget[target.ws] ?? .distantPast
-                    let prevCount = countByTarget[target.ws] ?? 0
-                    if forceProbe || prevCount == 0 || now.timeIntervalSince(lastProbe) >= Self.probeInterval {
-                        // Tiny health probe; re-scans if count was 0 or re-injects if page navigated/reloaded.
-                        if let probeResult = try? await Engine.probe(ws: target.ws, hash: compiled.hash) {
-                            if probeResult < 0 {
-                                if let count = try? await Engine.inject(ws: target.ws, source: compiled.source) {
-                                    appliedHashByTarget[target.ws] = compiled.hash
-                                    countByTarget[target.ws] = count
-                                    lastProbeByTarget[target.ws] = now
-                                    marked += count
-                                }
-                            } else {
-                                countByTarget[target.ws] = probeResult
-                                lastProbeByTarget[target.ws] = now
-                                marked += probeResult
-                            }
-                        } else {
-                            // Transient error on target; clear so next tick re-checks cleanly.
-                            appliedHashByTarget.removeValue(forKey: target.ws)
-                            countByTarget.removeValue(forKey: target.ws)
-                        }
-                    } else {
-                        marked += prevCount
-                    }
-                }
+            if let wsURL = await Engine.browserWebSocketURL(port: app.port) {
+                connectSession(for: app, wsURL: wsURL)
+                continue
             }
 
-            setStatus(marked > 0 ? "فعال · \(marked) بلوک" : "در انتظار محتوا", for: app.id)
+            if !lastFailedRestart.contains(app.id) {
+                setStatus("نیاز به ری‌استارت", for: app.id)
+            }
         }
     }
 
@@ -528,7 +562,8 @@ final class Store: ObservableObject {
         lastFailedRestart.remove(app.id)
         setStatus("در حال آماده‌سازی…", for: app.id)
         if Engine.isRunning(app) {
-            if (await Engine.targets(port: app.port)).isEmpty {
+            if await Engine.browserWebSocketURL(port: app.port) == nil {
+                stopSession(forAppID: app.id)
                 setStatus("در حال ری‌استارت…", for: app.id)
                 let ok = await Engine.restart(app)
                 if !ok {
@@ -537,6 +572,7 @@ final class Store: ObservableObject {
                 }
             }
         } else {
+            stopSession(forAppID: app.id)
             setStatus("در حال اجرا…", for: app.id)
             let launched = await Engine.launch(app)
             if !launched {
@@ -546,7 +582,7 @@ final class Store: ObservableObject {
             }
             for _ in 0..<50 {
                 try? await Task.sleep(nanoseconds: 300_000_000)
-                if !(await Engine.targets(port: app.port).isEmpty) { break }
+                if await Engine.browserWebSocketURL(port: app.port) != nil { break }
             }
         }
     }
