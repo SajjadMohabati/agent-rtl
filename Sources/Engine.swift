@@ -737,9 +737,18 @@ enum Engine {
 
       function flushMutations() {
         flushTimer = 0;
+        ensureStyle(document);
+        observeRoot(document);
         if (pendingAdded.size > 0) {
           pendingAdded.forEach(function (el) {
-            if (el.isConnected) markRoot(el, true);
+            if (!el.isConnected) return;
+            markRoot(el, true);
+            if (el.parentElement && el.parentElement.closest) {
+              var parentProse = el.parentElement.closest(PROSE_SEL);
+              if (parentProse && parentProse !== el) {
+                labelProse(parentProse);
+              }
+            }
           });
           pendingAdded.clear();
         }
@@ -757,12 +766,11 @@ enum Engine {
       }
 
       function observeRoot(root) {
-        if (!root || root.__agentRtlObserved) return;
-        root.__agentRtlObserved = true;
-        trackRoot(root);
-
+        if (!root) return;
         var target = root.nodeType === 9 ? root.documentElement : root;
-        if (!target) return;
+        if (!target || target.__agentRtlObserved) return;
+        target.__agentRtlObserved = true;
+        trackRoot(root);
 
         var obs = new MutationObserver(function (records) {
           var queued = false;
@@ -771,16 +779,24 @@ enum Engine {
             if (rec.type === 'characterData') {
               pendingText.add(rec.target);
               queued = true;
-            } else if (rec.addedNodes && rec.addedNodes.length) {
-              for (var j = 0; j < rec.addedNodes.length; j++) {
-                var added = rec.addedNodes[j];
-                if (added.nodeType === 1) {
-                  if (!SKIP_TAGS[added.tagName]) {
-                    pendingAdded.add(added);
+            } else {
+              if (rec.addedNodes && rec.addedNodes.length) {
+                for (var j = 0; j < rec.addedNodes.length; j++) {
+                  var added = rec.addedNodes[j];
+                  if (added.nodeType === 1) {
+                    if (!SKIP_TAGS[added.tagName]) {
+                      pendingAdded.add(added);
+                      queued = true;
+                    }
+                  } else if (added.nodeType === 3) {
+                    pendingText.add(added);
                     queued = true;
                   }
-                } else if (added.nodeType === 3) {
-                  pendingText.add(added);
+                }
+              }
+              if (rec.removedNodes && rec.removedNodes.length) {
+                if (rec.target && rec.target.nodeType === 1) {
+                  pendingText.add(rec.target);
                   queued = true;
                 }
               }
@@ -790,21 +806,24 @@ enum Engine {
         });
         obs.observe(target, { childList: true, subtree: true, characterData: true });
 
-        root.addEventListener('input', function (ev) {
-          var t = ev.target;
-          if (!t || t.nodeType !== 1) return;
-          if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') {
-            labelProse(t);
-            return;
-          }
-          var doc = t.ownerDocument || document;
-          var sel = doc.getSelection && doc.getSelection();
-          if (sel && sel.anchorNode) {
-            handleTextChange(sel.anchorNode);
-          } else {
-            labelProse(t);
-          }
-        }, true);
+        if (!root.__agentRtlInputHooked) {
+          root.__agentRtlInputHooked = true;
+          root.addEventListener('input', function (ev) {
+            var t = ev.target;
+            if (!t || t.nodeType !== 1) return;
+            if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') {
+              labelProse(t);
+              return;
+            }
+            var doc = t.ownerDocument || document;
+            var sel = doc.getSelection && doc.getSelection();
+            if (sel && sel.anchorNode) {
+              handleTextChange(sel.anchorNode);
+            } else {
+              labelProse(t);
+            }
+          }, true);
+        }
       }
 
       function countMarked() {
@@ -828,6 +847,7 @@ enum Engine {
 
       function scan() {
         ensureStyle(document);
+        observeRoot(document);
         markRoot(document, true);
         return countMarked();
       }
@@ -843,6 +863,7 @@ enum Engine {
           navTimers.push(setTimeout(function () {
             try {
               ensureStyle(document);
+              observeRoot(document);
               markRoot(document, true);
             } catch (e) {}
           }, delays[d]));
@@ -873,8 +894,23 @@ enum Engine {
           }
           window.addEventListener('popstate', scheduleNavRescan, true);
           window.addEventListener('hashchange', scheduleNavRescan, true);
-          window.addEventListener('DOMContentLoaded', scheduleNavRescan, true);
-          window.addEventListener('load', scheduleNavRescan, true);
+          window.addEventListener('DOMContentLoaded', function () {
+            try { scan(); } catch (e) {}
+            scheduleNavRescan();
+          }, true);
+          window.addEventListener('load', function () {
+            try { scan(); } catch (e) {}
+            scheduleNavRescan();
+          }, true);
+          document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') {
+              try {
+                ensureStyle(document);
+                observeRoot(document);
+                markRoot(document, false);
+              } catch (e) {}
+            }
+          }, true);
         } catch (e) {}
       }
 
@@ -1489,7 +1525,7 @@ final class CDPBrowserSession {
             self?.runLoop()
         }
         thread.name = "dev.agentrtl.cdp.\(app.rawValue)"
-        thread.qualityOfService = .utility
+        thread.qualityOfService = .default
         thread.start()
     }
 
@@ -1693,7 +1729,7 @@ final class CDPBrowserSession {
                     reportStatus()
                 }
 
-            case "Page.loadEventFired":
+            case "Page.domContentEventFired", "Page.loadEventFired":
                 if let sessionId = obj["sessionId"] as? String, targetsBySession[sessionId] != nil {
                     try applyToSession(sessionId, force: true)
                 }
@@ -1701,10 +1737,12 @@ final class CDPBrowserSession {
             case "Page.frameNavigated":
                 if let sessionId = obj["sessionId"] as? String,
                     targetsBySession[sessionId] != nil,
-                    let frame = params["frame"] as? [String: Any],
-                    frame["parentId"] == nil
+                    let frame = params["frame"] as? [String: Any]
                 {
-                    if let newURL = frame["url"] as? String, var state = targetsBySession[sessionId] {
+                    if frame["parentId"] == nil,
+                        let newURL = frame["url"] as? String,
+                        var state = targetsBySession[sessionId]
+                    {
                         state.url = newURL
                         targetsBySession[sessionId] = state
                     }

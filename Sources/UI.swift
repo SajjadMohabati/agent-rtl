@@ -104,6 +104,7 @@ final class Store: ObservableObject {
     private var timerInterval: TimeInterval = 0
     private var settingsDebounceTask: Task<Void, Never>?
     private var workspaceObservers: [NSObjectProtocol] = []
+    private var appNapActivity: NSObjectProtocol?
 
     private var isTicking = false
     private var pendingTick = false
@@ -149,6 +150,9 @@ final class Store: ObservableObject {
     deinit {
         timer?.invalidate()
         settingsDebounceTask?.cancel()
+        if let token = appNapActivity {
+            ProcessInfo.processInfo.endActivity(token)
+        }
         for session in sessions.values {
             session.stop()
         }
@@ -384,7 +388,23 @@ final class Store: ObservableObject {
         }
     }
 
+    private func updateAppNapState() {
+        let anyActive = activeEnabledApps.contains { Engine.isRunning($0) }
+        if anyActive {
+            if appNapActivity == nil {
+                appNapActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep],
+                    reason: "Keep persistent CDP RTL injection responsive for running target apps"
+                )
+            }
+        } else if let token = appNapActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            appNapActivity = nil
+        }
+    }
+
     private func updatePollingSchedule() {
+        updateAppNapState()
         let enabledApps = activeEnabledApps
         let needsPolling = enabledApps.contains { app in
             Engine.isRunning(app) && sessions[app.id] == nil

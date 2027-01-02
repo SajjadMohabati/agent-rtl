@@ -1147,9 +1147,18 @@ INJECTOR_SCRIPT = r"""(function (options) {
 
   function flushMutations() {
     flushTimer = 0;
+    ensureStyle(document);
+    observeRoot(document);
     if (pendingAdded.size > 0) {
       pendingAdded.forEach(function (el) {
-        if (el.isConnected) markRoot(el, false);
+        if (!el.isConnected) return;
+        markRoot(el, true);
+        if (el.parentElement && el.parentElement.closest) {
+          var parentProse = el.parentElement.closest(PROSE_SEL);
+          if (parentProse && parentProse !== el) {
+            labelProse(parentProse);
+          }
+        }
       });
       pendingAdded.clear();
     }
@@ -1167,12 +1176,11 @@ INJECTOR_SCRIPT = r"""(function (options) {
   }
 
   function observeRoot(root) {
-    if (!root || root.__agentRtlObserved) return;
-    root.__agentRtlObserved = true;
-    trackRoot(root);
-
+    if (!root) return;
     var target = root.nodeType === 9 ? root.documentElement : root;
-    if (!target) return;
+    if (!target || target.__agentRtlObserved) return;
+    target.__agentRtlObserved = true;
+    trackRoot(root);
 
     var obs = new MutationObserver(function (records) {
       var queued = false;
@@ -1181,16 +1189,24 @@ INJECTOR_SCRIPT = r"""(function (options) {
         if (rec.type === 'characterData') {
           pendingText.add(rec.target);
           queued = true;
-        } else if (rec.addedNodes && rec.addedNodes.length) {
-          for (var j = 0; j < rec.addedNodes.length; j++) {
-            var added = rec.addedNodes[j];
-            if (added.nodeType === 1) {
-              if (!SKIP_TAGS[added.tagName]) {
-                pendingAdded.add(added);
+        } else {
+          if (rec.addedNodes && rec.addedNodes.length) {
+            for (var j = 0; j < rec.addedNodes.length; j++) {
+              var added = rec.addedNodes[j];
+              if (added.nodeType === 1) {
+                if (!SKIP_TAGS[added.tagName]) {
+                  pendingAdded.add(added);
+                  queued = true;
+                }
+              } else if (added.nodeType === 3) {
+                pendingText.add(added);
                 queued = true;
               }
-            } else if (added.nodeType === 3) {
-              pendingText.add(added);
+            }
+          }
+          if (rec.removedNodes && rec.removedNodes.length) {
+            if (rec.target && rec.target.nodeType === 1) {
+              pendingText.add(rec.target);
               queued = true;
             }
           }
@@ -1200,21 +1216,24 @@ INJECTOR_SCRIPT = r"""(function (options) {
     });
     obs.observe(target, { childList: true, subtree: true, characterData: true });
 
-    root.addEventListener('input', function (ev) {
-      var t = ev.target;
-      if (!t || t.nodeType !== 1) return;
-      if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') {
-        labelProse(t);
-        return;
-      }
-      var doc = t.ownerDocument || document;
-      var sel = doc.getSelection && doc.getSelection();
-      if (sel && sel.anchorNode) {
-        handleTextChange(sel.anchorNode);
-      } else {
-        labelProse(t);
-      }
-    }, true);
+    if (!root.__agentRtlInputHooked) {
+      root.__agentRtlInputHooked = true;
+      root.addEventListener('input', function (ev) {
+        var t = ev.target;
+        if (!t || t.nodeType !== 1) return;
+        if (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') {
+          labelProse(t);
+          return;
+        }
+        var doc = t.ownerDocument || document;
+        var sel = doc.getSelection && doc.getSelection();
+        if (sel && sel.anchorNode) {
+          handleTextChange(sel.anchorNode);
+        } else {
+          labelProse(t);
+        }
+      }, true);
+    }
   }
 
   function countMarked() {
@@ -1236,6 +1255,75 @@ INJECTOR_SCRIPT = r"""(function (options) {
     return total;
   }
 
+  function scan() {
+    ensureStyle(document);
+    observeRoot(document);
+    markRoot(document, true);
+    return countMarked();
+  }
+
+  var navTimers = [];
+  function scheduleNavRescan() {
+    for (var i = 0; i < navTimers.length; i++) {
+      clearTimeout(navTimers[i]);
+    }
+    navTimers = [];
+    var delays = [60, 250, 800, 1800, 3500];
+    for (var d = 0; d < delays.length; d++) {
+      navTimers.push(setTimeout(function () {
+        try {
+          ensureStyle(document);
+          observeRoot(document);
+          markRoot(document, true);
+        } catch (e) {}
+      }, delays[d]));
+    }
+  }
+
+  function installNavHooks() {
+    if (window.__agentRtlNavHooked) return;
+    window.__agentRtlNavHooked = true;
+    try {
+      if (window.history) {
+        var origPush = history.pushState;
+        if (typeof origPush === 'function') {
+          history.pushState = function () {
+            var ret = origPush.apply(this, arguments);
+            scheduleNavRescan();
+            return ret;
+          };
+        }
+        var origReplace = history.replaceState;
+        if (typeof origReplace === 'function') {
+          history.replaceState = function () {
+            var ret = origReplace.apply(this, arguments);
+            scheduleNavRescan();
+            return ret;
+          };
+        }
+      }
+      window.addEventListener('popstate', scheduleNavRescan, true);
+      window.addEventListener('hashchange', scheduleNavRescan, true);
+      window.addEventListener('DOMContentLoaded', function () {
+        try { scan(); } catch (e) {}
+        scheduleNavRescan();
+      }, true);
+      window.addEventListener('load', function () {
+        try { scan(); } catch (e) {}
+        scheduleNavRescan();
+      }, true);
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') {
+          try {
+            ensureStyle(document);
+            observeRoot(document);
+            markRoot(document, false);
+          } catch (e) {}
+        }
+      }, true);
+    } catch (e) {}
+  }
+
   function update(newOptions) {
     var nextHash = newOptions.hash || '';
     var nextRtl = !!newOptions.rtl;
@@ -1249,21 +1337,22 @@ INJECTOR_SCRIPT = r"""(function (options) {
       } catch (e) {}
     }
 
-    if (nextRtl !== currentRtl) {
-      currentRtl = nextRtl;
-      markRoot(document, false);
-    }
-    return countMarked();
+    currentRtl = nextRtl;
+    installNavHooks();
+    return scan();
   }
 
   window.__agentRtl = {
     h: currentHash,
     update: update,
-    count: countMarked
+    count: countMarked,
+    scan: scan
   };
 
+  installNavHooks();
   markRoot(document, true);
   observeRoot(document);
+  scheduleNavRescan();
   return countMarked();
 })"""
 
